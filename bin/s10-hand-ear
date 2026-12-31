@@ -1,0 +1,239 @@
+#!/usr/bin/python3
+"""s10-hand-ear — turns speech into text on this laptop. Started by s10-hand, in the same lock-box: it cannot reach the internet.
+
+stdin:  listen (one sentence) | stay (sentence after sentence) | done (that was the sentence) | cancel (microphone off)
+stdout, one JSON per line:  {"ready": true}  {"level": 0..1, "bands": [5 of them]}  {"speech": true}  {"part": "words so far"}  {"heard": "..."}  {"end": true}  {"error": "..."}
+While you are still talking it already works out what you said, so the text is there the moment you stop. Between "listen" or "stay"
+and "end" the microphone is on, at no other time. Nothing is written to disk.
+The words it should know (names of your apps, places, people) are lines in words.txt next to memory.json.
+Needs s10-hand-setup (sherpa-onnx, Qwen3-ASR, Silero).
+"""
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import wave
+from pathlib import Path
+
+CHUNK, RATE = 512, 16000
+
+
+class Microphone:
+    """Hears from the moment it is made, so nothing is lost while the model is still loading."""
+
+    def __init__(self):
+        self.sound = queue.Queue()
+        self.source = subprocess.Popen(["parec", "--raw", f"--rate={RATE}", "--channels=1", "--format=s16le", "--latency-msec=30"],
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        while data := self.source.stdout.read(CHUNK * 2):
+            self.sound.put(data)
+        self.sound.put(b"")
+
+    def __iter__(self):
+        while data := self.sound.get():
+            yield np.frombuffer(data, np.int16).astype(np.float32) / 32768
+
+    def close(self):
+        self.source.terminate()
+        self.source.wait()
+
+
+early = None
+if __name__ == "__main__" and "--now" in sys.argv:
+    try:
+        early = Microphone()
+    except OSError:
+        pass
+
+import numpy as np  # noqa: E402
+import sherpa_onnx  # noqa: E402
+
+HERE = Path(sys.argv[1])                              # ~/.local/share/s10-hand/ear
+WAIT, LONGEST = 8., 24.                                # seconds: patience for the first word (listen); the most the model can take at once
+PEEK, PAUSE, THINKING = .4, 1.0, 2.2                   # seconds of silence: work out the words so far; the sentence is over; you are looking for a word
+OPEN_END = re.compile(r"(?:\b(?:and|then|to|the|a|an|on|in|into|from|for|with|of|my|or|so|but|that|also|this|is|search|type|copy|open|play|find|go|last|first|existing|please|uh|um|hmm|n)|[,…-]|\.\.\.)$", re.I)
+
+
+def bands(chunk):
+    """How loud five ranges of your voice are, from deep to bright: only for the picture of it."""
+    power = np.abs(np.fft.rfft(chunk * np.hanning(len(chunk))))
+    return [round(min(1., float(power[a:b].max()) * gain), 2) for a, b, gain in ((3, 9, .03), (9, 20, .045), (20, 45, .08), (45, 90, .16), (90, 170, .3))]
+
+
+def patience(text):
+    """How long a silence may be before the sentence is over. "Open Brave and" is not over; after "Open Brave" there is often more."""
+    text = text.strip()
+    if OPEN_END.search(text.rstrip(" .") if not text.endswith("...") else text):
+        return THINKING
+    return 1.4 if len(text.split()) <= 3 and re.match(r"(?:open|go|switch|copy|search|in|on)\b", text, re.I) else PAUSE
+
+
+def say(**what):
+    print(json.dumps(what), flush=True)
+
+
+class Ear:
+    def __init__(self):
+        model, self.words = HERE / "model", self.known()
+        self.model = sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
+            conv_frontend=str(model / "conv_frontend.onnx"), encoder=str(model / "encoder.int8.onnx"), decoder=str(model / "decoder.int8.onnx"),
+            tokenizer=str(model / "tokenizer"), num_threads=min(6, len(os.sched_getaffinity(0))), hotwords=",".join(self.words))
+        config = sherpa_onnx.VadModelConfig()
+        config.silero_vad.model, config.silero_vad.threshold = str(HERE / "silero_vad.onnx"), .5
+        config.silero_vad.min_silence_duration, config.silero_vad.min_speech_duration = .2, .15
+        config.sample_rate = RATE
+        self.vad = sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=60)
+
+    @staticmethod
+    def known():
+        try:
+            lines = (HERE.parent / "words.txt").read_text().splitlines()
+        except OSError:
+            lines = []
+        words = [re.sub(r"[^\w .+-]", "", w).strip() for w in lines]
+        return ["type", "press enter", "close", "window", "workspace", "brightness", "volume", "screenshot", "Claude", "terminal", "output"] + [w for w in words if w][:60]
+
+    def text(self, sound):
+        stream = self.model.create_stream()
+        stream.accept_waveform(RATE, sound)
+        self.model.decode_stream(stream)
+        text = stream.result.text.strip()
+        row = " ".join(self.words[1:5]).lower()        # unclear sound can make the model recite its word list
+        return "" if row in text.lower().replace(",", "") else text
+
+    def listen(self, chunks, told=lambda: None, tell=lambda **_: None, stay=False):
+        """Yields each sentence as text. told() returns "cancel", "done" or None. chunks: pieces of 512 samples, as they come."""
+        self.vad.reset()
+        heard, first, last, shown, i, sums = [], None, 0, 0., 0, None      # sums: (up to which piece, the thread's box) of the text so far
+        for i, chunk in enumerate(chunks):
+            word, now = told(), i * CHUNK / RATE
+            if word == "cancel":
+                return
+            heard.append(chunk)
+            self.vad.accept_waveform(chunk)
+            while not self.vad.empty():                # it collects the spoken parts; only whether you speak is needed
+                self.vad.pop()
+            if self.vad.is_speech_detected():
+                if first is None:
+                    first = len(heard) - 1
+                    tell(speech=True)
+                last = len(heard) - 1
+            if now - shown > .045:
+                shown = now
+                tell(level=round(min(1., float(np.sqrt(np.mean(chunk ** 2))) * 9), 2), bands=bands(chunk))
+            if first is None:
+                heard = heard[-40:] if stay else heard      # what came before your first word is not kept
+                if word == "done" or not stay and now > WAIT:
+                    yield ""
+                    if not stay:
+                        return
+                continue
+            quiet, over = (len(heard) - 1 - last) * CHUNK / RATE, word == "done" or len(heard) * CHUNK / RATE > LONGEST
+            if quiet > PEEK and (not sums or sums[0] != last):
+                sums = (last, self.behind(heard, first))
+            if sums and sums[0] == last and quiet > PEEK and sums[1].text is not None and not sums[1].shown:
+                sums[1].shown = True
+                if sums[1].text:
+                    tell(part=sums[1].text)
+            if not over and quiet > PAUSE and (sums[1].text is not None or quiet > 3.5):      # still working it out: keep listening, you may go on
+                over = quiet > patience(sums[1].wait())
+            if not over:
+                continue
+            text = sums[1].wait() if sums and sums[0] == last else self.behind(heard, first).wait()
+            heard, first, last, sums = heard[last + 8:], None, 0, None      # the start of your next sentence may be in there already
+            self.vad.reset()
+            yield text
+            if not stay:
+                return
+        if first is not None:                         # the sound ended in the middle of a sentence
+            yield self.behind(heard, first).wait()
+
+    def behind(self, heard, first):
+        """The text of the sound so far, worked out next to the listening."""
+        sound = np.concatenate(heard[max(0, first - 18):] + [np.zeros(RATE // 4, np.float32)])
+
+        class Box(threading.Thread):
+            text, shown = None, False
+
+            def run(box):
+                box.text = self.text(sound)
+
+            def wait(box):
+                box.join()
+                return box.text or ""
+        box = Box(daemon=True)
+        box.start()
+        return box
+
+
+def check(ear):
+    """A sentence that comes with the model (a French one), read from its file: proves that everything is installed right."""
+    with wave.open(str(HERE / "model/test_wavs/fr1.wav")) as f:
+        sound = np.frombuffer(f.readframes(f.getnframes()), np.int16).astype(np.float32) / 32768
+        assert f.getframerate() == RATE
+    sound = np.concatenate([np.zeros(RATE, np.float32), sound, np.zeros(RATE * 2, np.float32)])
+    began = time.monotonic()
+    words = " ".join(ear.listen([sound[i:i + CHUNK] for i in range(0, len(sound) - CHUNK, CHUNK)]))
+    print(f"{words}\n({time.monotonic() - began:.1f} s for {len(sound) / RATE:.0f} s of speech)")
+    return 0 if len(words) > 20 else 1
+
+
+def main():
+    global early
+    sys.stderr = os.fdopen(os.dup(2), "w", buffering=1)      # errors of this program go to the log, the chatter of the library does not
+    os.dup2(os.open(os.devnull, os.O_WRONLY), 2)
+    ear = Ear()
+    if sys.argv[2:] == ["--check"]:
+        return check(ear)
+    orders = queue.Queue()
+
+    def read():
+        for line in sys.stdin:
+            orders.put(line.strip())
+        orders.put("bye")
+    threading.Thread(target=read, daemon=True).start()
+    say(ready=True)
+    while True:
+        try:
+            order = orders.get(timeout=900)           # not used for a quarter of an hour: gives its memory back
+        except queue.Empty:
+            return 0
+        if order == "bye":
+            return 0
+        if order not in ("listen", "stay"):
+            continue
+
+        def told():
+            if orders.empty():
+                return None
+            word = orders.get()
+            if word == "bye":
+                orders.put("bye")
+                return "cancel"
+            return word if word in ("cancel", "done") else None
+        try:
+            sound, early = early or Microphone(), None
+        except OSError:
+            say(error="No microphone program (parec). Install libpulse.")
+            continue
+        try:
+            for text in ear.listen(sound, told, say, order == "stay"):
+                if order == "listen":
+                    sound.close()                      # off before the answer goes out
+                    say(end=True)
+                say(heard=text)
+        finally:
+            sound.close()
+        if order == "stay":
+            say(end=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

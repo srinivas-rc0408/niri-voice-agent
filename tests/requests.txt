@@ -1,0 +1,136 @@
+turn the volume all the way up
+make it quieter
+lower the volume a bit
+volume fifty percent
+set the volume to max
+mute the sound
+turn the sound back on
+dim the screen
+brightness to 70
+make the screen brighter
+lock my laptop
+take a screenshot of the screen
+open telegram
+launch vs code
+open the file manager
+open settings
+start spotify
+close telegram
+close brave
+quit firefox
+switch to claude
+go to telegram
+go to the terminal
+open claude and start a new chat
+minimize this
+maximize this window
+make this full screen
+move this window to the next workspace
+go to workspace three
+open a new tab
+close this tab
+reopen the closed tab
+go back
+go forward
+refresh
+scroll down a little
+scroll up
+go to the top of the page
+zoom in
+zoom out
+search for best laptops under 60000
+google weather in paris
+search amazon for wireless mouse
+find ram prices on flipkart
+look up niri window rules
+open github
+open my github profile
+open gmail
+check my mail
+open whatsapp web
+go to linkedin and search for ai internships
+play some lofi
+play some jazz
+play the trailer of the new movie
+play piano music on youtube
+pause the video
+resume
+next video
+skip 10 seconds
+go back 10 seconds
+play it from the beginning
+mute the video
+turn on bluetooth
+turn off wifi
+connect to wifi
+what's my battery
+how much battery do i have
+what day is it
+whats the date today
+how much ram is free
+how much space is left
+is it going to rain today
+what is 15 percent of 2400
+what is 45 times 12
+set a timer for 5 minutes
+remind me at 6 pm to call mom
+remind me tomorrow morning to submit the assignment
+wake me up at 7
+open downloads
+open the latest downloaded file
+open my resume
+create a folder called projects
+copy this
+paste
+select all
+undo
+save this file
+copy the last command output and give it to claude
+copy the error and ask claude to fix it
+run the last command from claude
+paste the terminal output here
+what does this page say
+summarize this page
+read this to me
+what is on my screen
+translate this page to english
+reply to this mail saying thank you
+write a mail to my professor about leave
+send a message to rahul on telegram saying i am late
+type hello world
+press escape
+press control s
+click on sign in
+click the blue button
+click on the second link
+double click on projects
+right click here
+show me all the numbers
+click seventeen
+open the third video
+stop
+cancel that
+never mind
+thank you
+shut down in ten minutes
+restart the laptop
+put the laptop to sleep
+log out
+turn on night light
+turn off the microphone
+start screen recording
+stop recording
+change the wallpaper
+show my clipboard history
+open the calculator and do 45 times 3
+open notes and write buy milk
+do the same again
+do that again
+what did i just ask
+what can you do
+open youtube and search for statistics lectures and open the second one
+open brave go to github and open my dotfiles repository
+mute and lock the screen
+open telegram and open claude side by side
+every 10 minutes refresh this page
+wait for the download to finish and tell me

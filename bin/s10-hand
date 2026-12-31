@@ -1,0 +1,2165 @@
+#!/usr/bin/python3
+"""s10-hand — say it or type it, and it happens (Win+H). Everything runs on this laptop.
+
+  s10-hand             open and listen; again: close, or stop what it is doing
+  s10-hand --warm      start hidden, so the first Win+H is instant
+  s10-hand --check     what is installed, what is missing, and whether the lock-box is closed
+
+s10-hand-brain decides and acts, s10-hand-ear hears; both are processes of their own, in a kernel lock-box, and if one of them
+fails it starts again at the next Win+H. This file is what you see: the panel under the clock and the hand that shows where it
+presses. Your instructions, facts and examples are plain files in ~/.local/share/s10-hand. Errors: ~/.local/state/s10/hand.log
+"""
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+import zipfile
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+from types import SimpleNamespace
+from base64 import b64decode
+
+
+def load(name):
+    loader = SourceFileLoader(name.replace("-", "_"), str(Path(__file__).resolve().with_name(name)))
+    sys.dont_write_bytecode = True
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+brain = load("s10-hand-brain")
+EAR = brain.STORE / "ear"
+BRAIN = str(Path(__file__).resolve().with_name("s10-hand-brain"))
+if __name__ == "__main__" and "--check" not in sys.argv:
+    LOG = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "s10/hand.log"
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    errors = open(LOG, "a" if LOG.exists() and LOG.stat().st_size < 200_000 else "w", buffering=1)
+    os.dup2(errors.fileno(), 2)                        # errors of all three programs end up here; never what you say
+    print(time.strftime("%F %T"), "start", file=sys.stderr, flush=True)
+
+import cairo  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell as Layer, Pango  # noqa: E402
+
+kit = load("s10-hand-kit" if Path(__file__).resolve().with_name("s10-hand-kit").exists() else "s10-panels")
+WIDTH, FACE = 560, 58
+PEARL_FILE = Path(__file__).resolve().parents[1] / "assets/pearl.raw"
+PACK = Path(__file__).resolve().parents[2] / "system/usr/share/plymouth/themes/s10/frames.zip"
+CSS = b"""
+.hand.page { background: none; padding: 8px; }
+.hand entry { background: transparent; border: none; box-shadow: none; padding: 4px 0; font: 500 17px "Inter", sans-serif; min-height: 34px; }
+.hand entry:focus { border: none; }
+.hand entry placeholder { color: #8b8b96; }
+.hand label.now { font-size: 14.5px; font-weight: 600; color: #ffffff; }
+.hand label.words { font-size: 15.5px; font-weight: 500; color: #ffffff; }
+.hand label.words.faint { font-size: 13px; color: #a2a2ae; }
+.hand label.plan { font-size: 13px; color: #8b8b96; }
+.hand label.plan.now { font-size: 13px; font-weight: 600; color: #ffffff; }
+.hand label.plan.past { color: #a2a2ae; }
+.hand label.said { font-size: 14.5px; font-weight: 500; }
+.hand label.asks { font-size: 15px; font-weight: 600; }
+.hand textview, .hand textview text { background-color: transparent; color: #ececf0; caret-color: #ffffff; font: 500 13px "Inter", sans-serif; }
+.hand .paper entry { font: 500 13px "Inter", sans-serif; min-height: 22px; padding: 0; }
+.hand .paper { background-color: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.10); border-radius: 14px; padding: 10px 12px; }
+.hand button.chip { background-color: rgba(255,255,255,.07); padding: 6px 12px; border-radius: 99px; }
+.hand button.chip label { font-weight: 500; color: #b9b9c4; }
+.hand button.chip:hover { background-color: rgba(255,255,255,.14); }
+.hand button.chip:hover label { color: #ffffff; }
+.hand .job { background-color: rgba(255,255,255,.05); border-radius: 18px; padding: 11px 12px; }
+.hand label.task { font-size: 13.5px; font-weight: 600; }
+.hand label.step { font-size: 12.5px; color: #a2a2ae; }
+.hand .job button { padding: 5px 11px; min-height: 22px; }
+.hand button.hear, .hand button.quiet { min-width: 34px; min-height: 34px; padding: 0; border-radius: 17px; background-color: transparent; }
+.hand button.hear:hover, .hand button.quiet:hover { background-color: rgba(255,255,255,.12); }
+.hand button.quiet label { padding: 0 10px; color: #a2a2ae; }
+.hand button.hear.live, .hand button.hear.live:hover { background-color: rgba(199,209,255,.20); box-shadow: 0 0 0 1.5px rgba(199,209,255,.85); }
+"""
+
+
+def follow(value, goal, dt, speed):
+    value += (goal - value) * (1 - math.exp(-dt * speed))
+    return goal if abs(goal - value) < .002 else value
+
+
+# ------------------------------------------------------------------ the drop with the eyes
+PEARL = ((.52, .78, 1.), (.72, .66, 1.), (1., .74, .80))   # ice, lilac, rose: the only colours it has
+
+
+class Fold(kit.Slide):
+    """A part of the panel that fades in and out. The pill does the moving."""
+
+    def __init__(self, child):
+        super().__init__(child, ms=170)
+        self.set_transition_type(Gtk.RevealerTransitionType.CROSSFADE)
+
+
+class Face(kit.Canvas):
+    """The same drop as in the power menu. It listens, thinks, waits for you, and is pleased when it worked."""
+    fps = 60
+    MOOD = {"idle": 1., "listen": 1.08, "think": .62, "act": .82, "ask": 1.12, "happy": .30, "sorry": .55}
+
+    def __init__(self):
+        super().__init__(FACE, FACE)
+        self.mood, self.t, self.level, self.loud, self.open_, self.busy = "idle", 0., 0., 0., 0., 0.
+        self.look, self.gaze, self.blink = [0., 0.], [0., 0.], 2.
+        data = bytearray(PEARL_FILE.read_bytes() if PEARL_FILE.exists() else zipfile.ZipFile(PACK).read("power/pearl-0.raw"))
+        side = math.isqrt(len(data))
+        big = cairo.ImageSurface.create_for_data(data, cairo.FORMAT_A8, side, side, side)
+        scale, size = 2 * .27, int(FACE * 2)           # drawn once at twice the size: sharp on any screen
+        self.pearl = cairo.ImageSurface(cairo.FORMAT_A8, size, size)
+        cr = cairo.Context(self.pearl)
+        cr.translate(size / 2, size / 2)
+        cr.scale(scale, scale)
+        cr.set_source_surface(big, -side / 2, -side / 2)
+        cr.paint()
+
+    def feel(self, mood):
+        if mood != self.mood:
+            self.mood, self.t = mood, 0.
+        self.wake()
+
+    def hear(self, level):
+        self.level = level
+        self.wake()
+
+    def step(self, dt):
+        self.t += dt
+        self.blink -= dt
+        if self.blink < -.24:
+            self.blink = 2.4 + 2.2 * abs(math.sin(self.t * 7.1))
+        self.look = {"think": [math.sin(self.t * 2.1) * .8, -.55], "act": [math.sin(self.t * 1.3) * .5, .5], "ask": [0., .15],
+                     "listen": [0., .1], "sorry": [0., .7]}.get(self.mood, [0., 0.])
+        self.gaze = [follow(g, w, dt, 9) for g, w in zip(self.gaze, self.look)]
+        self.loud = follow(self.loud, self.level if self.mood == "listen" else 0., dt, 16)
+        self.busy = follow(self.busy, float(self.mood in ("think", "act")), dt, 8)
+        self.open_ = follow(self.open_, self.MOOD[self.mood], dt, 13)
+        return True                                    # it is only on screen while you use it; Canvas sleeps when hidden
+
+    def paint(self, cr):
+        cr.translate(FACE / 2, FACE / 2)
+        if self.busy > .01:
+            a = self.t * 4.4
+            for i in range(14):                        # a light that runs around while it works
+                cr.arc(0, 0, 27.5, a - .16 * (i + 1), a - .16 * i + .02)
+                cr.set_line_width(2)
+                cr.set_source_rgba(1, 1, 1, self.busy * .75 * (1 - i / 14) ** 1.6)
+                cr.stroke()
+        grow = 1 + .05 * self.loud + (.10 * math.exp(-5 * self.t) * math.sin(13 * self.t) if self.mood == "happy" else 0)
+        cr.scale(grow, grow)
+        cr.arc(0, 0, 24.6, 0, 2 * math.pi)
+        cr.set_source_rgba(.02, .02, .025, 1)
+        cr.fill()
+        cr.save()
+        cr.scale(.5, .5)
+        cr.set_source_rgba(.965, .985, 1, 1)
+        cr.mask_surface(self.pearl, -FACE, -FACE)
+        cr.restore()
+        lid = max(0., abs(self.blink + .12) / .12) if -.24 < self.blink < 0 else 1.
+        for side in (-1, 1):
+            cr.save()
+            cr.translate(side * 7.2 + self.gaze[0] * 3.6, self.gaze[1] * 3.2)
+            if self.mood == "happy":                   # smiling eyes
+                cr.arc(0, 2.5, 4.2, math.pi * 1.12, math.pi * 1.88)
+                cr.set_line_width(2.6)
+                cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                cr.set_source_rgba(1, 1, 1, 1)
+                cr.stroke()
+            else:
+                high = max(1.1, 6.6 * self.open_ * min(1., lid))
+                kit.rounded(cr, -2.7, -high, 5.4, high * 2, 2.7 if high > 2.7 else high)
+                cr.set_source_rgba(1, 1, 1, 1)
+                cr.fill()
+            cr.restore()
+
+
+class Wave(kit.Canvas):
+    """Your voice as silk: threads that twist around each other. Deep tones move the middle, bright ones the ends."""
+    THREADS, POINTS = 9, 41
+
+    def __init__(self):
+        super().__init__(-1, 50)
+        self.aim, self.level, self.t, self.goal, self.bands = 0., 0., 0., [0.] * 5, [0.] * 5
+        self.set_hexpand(True)
+
+    def hear(self, level, bands=()):
+        self.aim = level
+        self.goal = list(bands) or [level] * 5
+
+    def step(self, dt):
+        self.level += (self.aim - self.level) * (1 - math.exp(-dt * (26 if self.aim > self.level else 7)))
+        for i, goal in enumerate(self.goal):
+            self.bands[i] += (goal - self.bands[i]) * (1 - math.exp(-dt * (24 if goal > self.bands[i] else 8)))
+        self.t += dt * (1.1 + self.level * 2.2)
+        self.fps = 60 if self.level > .04 else 24      # quiet: it hardly costs anything
+        return True
+
+    def paint(self, cr):
+        w, h, last, xs, wide = self.get_allocated_width(), self.get_allocated_height(), self.POINTS - 1, [], []
+        for i in range(self.POINTS):
+            u = i / last
+            at = min(3.999, abs(u - .5) * 8)
+            tone = self.bands[int(at)] * (1 - at % 1) + self.bands[int(at) + 1] * (at % 1)
+            xs.append(u * w)
+            wide.append(math.sin(math.pi * u) ** 1.5 * (1.8 + (h / 2 - 3.5) * min(1., tone * 1.15) ** .7))
+        cr.set_operator(cairo.OPERATOR_ADD)
+        for n in range(self.THREADS):
+            u = n / (self.THREADS - 1)
+            ys = [h / 2 + math.sin(x * .034 + self.t * (2.3 - .5 * u) + u * 2.6) * a * (1 - .45 * u) for x, a in zip(xs, wide)]
+            a, b, v = (PEARL[0], PEARL[1], u * 2) if u < .5 else (PEARL[1], PEARL[2], u * 2 - 1)
+            colour, bright = [p + (q - p) * v for p, q in zip(a, b)], (.95 if n == 0 else .6 - .3 * u) * (.6 + .4 * min(1., self.level * 3))
+            tone = cairo.LinearGradient(0, 0, w, 0)
+            for at, alpha in ((0, 0), (.22, bright), (.78, bright), (1, 0)):
+                tone.add_color_stop_rgba(at, *colour, alpha)
+            cr.move_to(xs[0], ys[0])
+            for i in range(1, last):
+                mx, my, (px, py) = (xs[i] + xs[i + 1]) / 2, (ys[i] + ys[i + 1]) / 2, cr.get_current_point()
+                cr.curve_to(px + (xs[i] - px) * 2 / 3, py + (ys[i] - py) * 2 / 3, mx + (xs[i] - mx) * 2 / 3, my + (ys[i] - my) * 2 / 3, mx, my)
+            cr.set_line_width(1.9 if n == 0 else 1.05)
+            cr.set_source(tone)
+            cr.stroke()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+
+class Spring:
+    """A value that glides to its goal and lands softly."""
+
+    def __init__(self, value, pull=300., brake=29.):
+        self.value, self.goal, self.speed, self.pull, self.brake = value, value, 0., pull, brake
+
+    def step(self, dt):
+        for _ in range(4):
+            self.speed += ((self.goal - self.value) * self.pull - self.speed * self.brake) * dt / 4
+            self.value += self.speed * dt / 4
+        if abs(self.goal - self.value) < .4 / max(1., self.pull / 300) and abs(self.speed) < 4:
+            self.value, self.speed = self.goal, 0.
+        return self.value != self.goal
+
+
+class Island(Gtk.EventBox):
+    """The black pill. It takes the size of what is in it, in one flowing movement, and carries the light on its rim."""
+    ROOM = 16                                          # clear space around it for the light
+
+    def __init__(self, win, moved):
+        super().__init__(visible_window=False)
+        self.win, self.moved, self.tick, self.last = win, moved, 0, 0.
+        self.wide, self.high, self.open = Spring(90.), Spring(4.), Spring(0., 210., 24.)
+        self.light, self.glow, self.voice, self.turn, self.busy = 0., 0., 0., 0., False
+
+    def hold(self, page):
+        self.page = page                               # the pill itself fills the window: its light needs the room
+        page.set_halign(Gtk.Align.CENTER)
+        page.set_valign(Gtk.Align.START)
+        page.set_margin_top(self.ROOM)
+        page.set_margin_bottom(self.ROOM)
+        self.add(page)
+        page.connect("size-allocate", self.sized)
+
+    def sized(self, _page, size):
+        if (size.width, size.height) != (self.wide.goal, self.high.goal):
+            self.wide.goal, self.high.goal = float(size.width), float(size.height)
+            if self.open.value < .02:                  # it comes out of the bar as a drop
+                self.wide.value, self.high.value = 90., 40.
+            self.go()
+
+    def show_light(self, light, busy=False):
+        """light 0..1: how bright the rim is. busy: it runs around."""
+        self.light, self.busy = light, busy
+        self.go()
+
+    def reveal(self, on):
+        self.open.goal = float(on)
+        self.go()
+
+    def go(self):
+        if not self.tick and self.win.get_mapped():
+            self.last = time.monotonic()
+            self.tick = self.win.add_tick_callback(self.frame)
+
+    def need(self):
+        """How high the window must be so that nothing is cut off while it moves."""
+        return math.ceil(max(self.high.value, self.high.goal)) + 2 * self.ROOM
+
+    def frame(self, *_):
+        now = time.monotonic()
+        if now - self.last < .0125:                    # 144 Hz screen: every second picture is enough
+            return True
+        dt, self.last = min(now - self.last, .034), now
+        moving = [s.step(dt) for s in (self.wide, self.high, self.open)]
+        self.glow = follow(self.glow, self.light, dt, 7)
+        self.voice = follow(self.voice, 0., dt, 6)
+        if self.busy or self.glow > .01:
+            self.turn += dt * (2.6 if self.busy else .5 + self.voice * 3)
+        self.queue_draw()
+        self.moved(any(moving))
+        if any(moving) or self.busy or self.voice > .01 or self.glow != self.light:
+            return True
+        self.tick = 0
+        return False
+
+    def rect(self):
+        w, h, s = self.wide.value, self.high.value, min(1.06, max(0., self.open.value))
+        w, h = 90 + (w - 90) * s, h * min(1., s * 1.25)
+        return (self.get_allocated_width() - w) / 2, self.ROOM - 12 * (1 - min(1., s)), w, max(2., h)
+
+    def rim(self, cr, alpha):
+        """The colours of the rim: they turn around the pill."""
+        w, h = self.get_allocated_width(), self.get_allocated_height()
+        dx, dy = math.cos(self.turn) * w / 2, math.sin(self.turn) * w / 2
+        tone = cairo.LinearGradient(w / 2 - dx, h / 2 - dy, w / 2 + dx, h / 2 + dy)
+        for at, colour, a in ((0, 0, 1.), (.32, 1, .75), (.58, 1, .10), (.8, 2, .25), (1, 2, .9)):
+            tone.add_color_stop_rgba(at, *PEARL[colour], a * alpha)
+        cr.set_source(tone)
+
+    def do_draw(self, cr):
+        shown = min(1., max(0., self.open.value))
+        if shown <= .01:
+            return False
+        x, y, w, h = self.rect()
+        r = min(h / 2, 30.)
+        bright = min(1., self.glow * (.55 + .7 * self.voice)) * shown
+        if bright > .01:
+            for i in range(5):                         # the light falls outwards
+                kit.rounded(cr, x - i, y - i, w + 2 * i, h + 2 * i, r + i)
+                cr.set_line_width(2.5 + 4.2 * i)
+                self.rim(cr, bright * .17 * (1 - i / 5.5))
+                cr.stroke()
+        kit.rounded(cr, x, y, w, h, r)
+        cr.set_source_rgba(.024, .024, .031, .985 * min(1., shown * 2))
+        cr.fill_preserve()
+        cr.save()
+        cr.clip()
+        ink = max(0., (shown - .45) / .55)
+        if ink > 0:
+            cr.push_group()
+            Gtk.EventBox.do_draw(self, cr)
+            cr.pop_group_to_source()
+            cr.paint_with_alpha(ink)
+        cr.restore()
+        kit.rounded(cr, x + .75, y + .75, w - 1.5, h - 1.5, r - .75)
+        cr.set_line_width(1)
+        cr.set_source_rgba(1, 1, 1, .11 * shown)
+        cr.stroke_preserve()
+        cr.set_line_width(1.5)
+        if bright > .01:
+            self.rim(cr, min(1., bright * 1.5))
+            cr.stroke()
+        cr.new_path()
+        return False
+
+
+# ------------------------------------------------------------------ the hand on the screen
+def open_eyes():
+    """Lets apps tell the names and places of their buttons. Firefox, KDE and GTK apps do that only while this switch of the desktop is on; without it
+    the hand has to read pixels. It works for windows that are open already, too."""
+    try:
+        subprocess.run(["busctl", "--user", "set-property", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status", "IsEnabled", "b", "true"], capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass                                           # it reads the screen then, as before
+
+
+class Pointer:
+    """Glides to what it is going to press, so you always see it before it happens. Clicks go through it."""
+
+    def __init__(self, stage):
+        edge = Layer.Edge
+        self.win = kit.Stage.layer(stage, edge.TOP, edge.BOTTOM, edge.LEFT, edge.RIGHT)
+        Layer.set_exclusive_zone(self.win, -1)
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)
+        self.marks, self.fade = [], 0
+        self.x = self.y = self.gx = self.gy = self.vx = self.vy = None
+        self.shown, self.goal, self.press, self.tick, self.last, self.timer = 0., 0., 9., 0, 0., 0
+        self.win.connect("draw", lambda _w, cr: self.paint(cr))
+        self.win.connect("size-allocate", lambda *_: self.through())
+
+    def through(self):
+        if self.win.get_window():
+            self.win.get_window().input_shape_combine_region(cairo.Region(), 0, 0)
+
+    def go(self, x, y, *_):
+        if self.x is not None:
+            self.dirty()
+        if self.x is None or not self.goal:
+            screen = Gdk.Display.get_default().get_monitor(0).get_geometry()
+            self.x, self.y, self.vx, self.vy = screen.width / 2, 120., 0., 0.       # it comes out of the panel
+        self.gx, self.gy, self.goal = x, y, 1.
+        self.win.show_all()
+        self.through()
+        self.run()
+
+    def number(self, marks):
+        """[[number, x, y], ...]: a small tag at the left of everything that can be pressed. [] takes them away. They go by themselves after 40 s."""
+        self.marks = marks
+        if self.fade:
+            GLib.source_remove(self.fade)
+        self.fade = GLib.timeout_add_seconds(40, self.forget) if marks else 0
+        if marks:
+            self.win.show_all()
+            self.through()
+        elif not self.tick and not self.shown:
+            self.win.hide()
+        self.win.queue_draw()
+
+    def forget(self):
+        self.fade = 0
+        self.number([])
+        return False
+
+    def tags(self, cr):
+        cr.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(11)
+        for n, x, y in self.marks:
+            size = cr.text_extents(str(n))
+            w = max(18, size.width + 10)
+            left = max(2, x - w - 3)
+            kit.rounded(cr, left, y - 9, w, 18, 9)
+            cr.set_source_rgba(.96, .97, 1, .97)
+            cr.fill_preserve()
+            cr.set_line_width(1)
+            cr.set_source_rgba(.05, .05, .09, .55)
+            cr.stroke()
+            cr.set_source_rgba(.06, .06, .10, 1)
+            cr.move_to(left + w / 2 - size.width / 2 - size.x_bearing, y - size.height / 2 - size.y_bearing)
+            cr.show_text(str(n))
+
+    def tap(self):
+        self.press = 0.
+        self.run()
+
+    def run(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(2600, self.leave)
+        if not self.tick:
+            self.last = time.monotonic()
+            self.tick = self.win.add_tick_callback(self.frame)
+
+    def gone(self):
+        """Off the screen at once."""
+        if self.timer:
+            GLib.source_remove(self.timer)
+        if self.tick:
+            self.win.remove_tick_callback(self.tick)
+        self.timer, self.tick, self.goal, self.shown = 0, 0, 0., 0.
+        if self.marks:
+            self.win.queue_draw()
+        else:
+            self.win.hide()
+
+    def leave(self):
+        self.timer, self.goal = 0, 0.
+        if not self.tick:
+            self.last = time.monotonic()
+            self.tick = self.win.add_tick_callback(self.frame)
+        return False
+
+    def frame(self, *_):
+        now = time.monotonic()
+        if now - self.last < .0125:
+            return True
+        dt, self.last = min(now - self.last, .034), now
+        self.dirty()
+        for _ in range(4):                             # a spring that arrives without swinging
+            h = dt / 4
+            self.vx += ((self.gx - self.x) * 1400 - self.vx * 75) * h
+            self.vy += ((self.gy - self.y) * 1400 - self.vy * 75) * h
+            self.x, self.y = self.x + self.vx * h, self.y + self.vy * h
+        self.shown = follow(self.shown, self.goal, dt, 12)
+        self.press += dt
+        self.dirty()
+        if self.shown == 0 and not self.goal:
+            if not self.marks:
+                self.win.hide()
+            self.tick = 0
+            return False
+        if self.shown == 1 and self.goal and self.press > .7 and math.hypot(self.gx - self.x, self.gy - self.y) < .3 and abs(self.vx) + abs(self.vy) < 2:
+            self.tick = 0                              # arrived: nothing is drawn until it moves again
+            return False
+        return True
+
+    def dirty(self):
+        self.win.queue_draw_area(int(self.x) - 130, int(self.y) - 130, 260, 260)
+        if self.gx is not None:
+            self.win.queue_draw_area(int(self.gx) - 50, int(self.gy) - 50, 100, 100)
+
+    def paint(self, cr):
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        if self.marks:
+            self.tags(cr)
+        if self.x is None or not self.shown:
+            return
+        speed = math.hypot(self.vx, self.vy)
+        if speed > 60:                                 # a tail of light while it moves
+            back = min(110., speed * .045)
+            tx, ty = self.x - self.vx / speed * back, self.y - self.vy / speed * back
+            tail = cairo.LinearGradient(self.x, self.y, tx, ty)
+            tail.add_color_stop_rgba(0, .80, .84, 1, .55 * self.shown)
+            tail.add_color_stop_rgba(1, .80, .84, 1, 0)
+            cr.set_source(tail)
+            cr.set_line_width(7)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.move_to(self.x, self.y)
+            cr.line_to(tx, ty)
+            cr.stroke()
+        t = self.press / .5
+        if t < 1:                                      # the press: light that opens where it really clicks
+            out = 1 - (1 - t) ** 3
+            wave = cairo.RadialGradient(self.gx, self.gy, 0, self.gx, self.gy, 12 + 30 * out)
+            wave.add_color_stop_rgba(0, .80, .84, 1, 0)
+            wave.add_color_stop_rgba(.72, .80, .84, 1, .50 * (1 - t) * self.shown)
+            wave.add_color_stop_rgba(1, .80, .84, 1, 0)
+            cr.set_source(wave)
+            cr.arc(self.gx, self.gy, 12 + 30 * out, 0, 2 * math.pi)
+            cr.fill()
+        size = 13 - 4 * math.exp(-((self.press - .08) / .06) ** 2)      # open in the middle: you read what is under it
+        halo = cairo.RadialGradient(self.x, self.y, size * .6, self.x, self.y, 30)
+        halo.add_color_stop_rgba(0, .78, .82, 1, 0)
+        halo.add_color_stop_rgba(.35, .78, .82, 1, .30 * self.shown)
+        halo.add_color_stop_rgba(1, .78, .82, 1, 0)
+        cr.set_source(halo)
+        cr.arc(self.x, self.y, 30, 0, 2 * math.pi)
+        cr.fill()
+        cr.arc(self.x, self.y, size, 0, 2 * math.pi)
+        cr.set_line_width(4.5)
+        cr.set_source_rgba(.04, .04, .07, .45 * self.shown)      # so that it shows on white pages too
+        cr.stroke_preserve()
+        cr.set_line_width(2)
+        cr.set_source_rgba(1, 1, 1, .96 * self.shown)
+        cr.stroke()
+
+
+# ------------------------------------------------------------------ work in the background
+class View(kit.Canvas):
+    """What it is doing on its own screen, live. A click makes it large."""
+    SMALL, LARGE = (176, 99), (WIDTH - 84, (WIDTH - 84) * 9 // 16)
+
+    def __init__(self):
+        super().__init__(*self.SMALL)
+        self.size, self.picture, self.old, self.mix, self.t = self.SMALL, None, None, 1., 0.
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.connect("button-press-event", self.grow)
+        self.set_valign(Gtk.Align.START)
+
+    def grow(self, *_):
+        self.size = self.LARGE if self.size == self.SMALL else self.SMALL
+        self.set_size_request(*self.size)
+        self.get_parent().get_parent().set_orientation(Gtk.Orientation.VERTICAL if self.size == self.LARGE else Gtk.Orientation.HORIZONTAL)
+        return True
+
+    def show_picture(self, data):
+        loader = GdkPixbuf.PixbufLoader()
+        try:
+            loader.write(b64decode(data))
+            loader.close()
+        except GLib.Error:
+            return
+        self.old, self.picture, self.mix = self.picture, loader.get_pixbuf(), 0.
+        self.wake()
+
+    def step(self, dt):
+        self.t += dt
+        self.mix = follow(self.mix, 1., dt, 9)
+        return self.mix < 1 or self.picture is None
+
+    def paint(self, cr):
+        w, h = self.size
+        cr.new_path()
+        for x, y, turn in ((w - 11, 11, -.5), (w - 11, h - 11, 0), (11, h - 11, .5), (11, 11, 1)):
+            cr.arc(x, y, 11, turn * math.pi, (turn + .5) * math.pi)
+        cr.close_path()
+        cr.clip_preserve()
+        cr.set_source_rgb(.035, .035, .045)
+        cr.paint()
+        for picture, alpha in ((self.old, 1.), (self.picture, self.mix)):
+            if picture:
+                cr.save()
+                cr.scale(w / picture.get_width(), h / picture.get_height())
+                Gdk.cairo_set_source_pixbuf(cr, picture, 0, 0)
+                cr.paint_with_alpha(alpha)
+                cr.restore()
+        if not self.picture:                           # it is still opening: three dots that breathe
+            for i in range(3):
+                cr.save()
+                cr.new_path()
+                cr.arc(w / 2 + (i - 1) * 12, h / 2, 2.6, 0, 2 * math.pi)
+                cr.set_source_rgba(1, 1, 1, .25 + .45 * max(0, math.sin(self.t * 4 - i * .8)))
+                cr.fill()
+                cr.restore()
+        cr.new_path()
+        kit.rounded(cr, .5, .5, w - 1, h - 1, 10.5)
+        cr.set_source_rgba(1, 1, 1, .14)
+        cr.set_line_width(1)
+        cr.stroke()
+
+
+class Job(Gtk.Box):
+    """One task in the background: what it does, and the buttons that make sense now."""
+    ENDED = ("done", "failed", "stopped")
+
+    def __init__(self, number, text, panel):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        kit.add_class(self, "job")
+        self.number, self.panel, self.state, self.url, self.text = number, panel, "queued", "", text
+        self.view = View()
+        self.frame = kit.box(True, 0, self.view)
+        self.frame.set_no_show_all(True)
+        self.task, self.now = kit.label(text[:1].upper() + text[1:], "task"), kit.label("Waiting for its turn", "step", wrap=True)
+        self.task.set_ellipsize(Pango.EllipsizeMode.END)
+        self.now.set_max_width_chars(44)
+        self.now.set_selectable(True)
+        self.now.set_can_focus(False)
+        self.buttons = kit.box(False, 8)
+        self.buttons.set_margin_top(5)
+        words = kit.box(True, 3, self.task, self.now, self.buttons)
+        words.set_valign(Gtk.Align.CENTER)
+        self.pack_start(self.frame, False, False, 0)
+        self.pack_start(words, True, True, 0)
+        self.offer(("Stop", self.stop))
+
+    def offer(self, *pairs):
+        for old in self.buttons.get_children():
+            old.destroy()
+        for i, (name, what) in enumerate(pairs):
+            button = kit.button(name, lambda w=what: w(), "go" if name in ("Yes, do it", "Now", "Open on my screen", "Answer") else "")
+            button.set_can_focus(False)
+            self.buttons.pack_start(button, False, False, 0)
+        self.buttons.show_all()
+
+    def stop(self):
+        self.now.set_text("Stopping")
+        self.panel.brain.order(halt=True, job=self.number)
+
+    def reply(self, value):
+        self.panel.brain.order(answer=value, job=self.number)
+        self.offer(("Stop", self.stop))
+
+    def away(self):
+        self.panel.brain.order(later=self.number)
+        self.panel.watch_idle()
+
+    def drop(self):
+        self.panel.drop(self)
+
+    def open_url(self):
+        subprocess.Popen(["xdg-open", self.url])
+        self.panel.close()
+
+    def wrong(self):
+        self.panel.wrong_goal(self.text)
+        self.drop()
+
+    def tell(self, m):
+        """A message of the brain about this job."""
+        before, self.state = self.state, m["state"]
+        if self.state == "running":
+            self.now.set_text(m.get("step") or "Working")
+            if before != "running":
+                self.offer(("Stop", self.stop))
+            self.frame.set_visible(not m.get("screen"))
+            self.view.set_visible(True)
+            if m.get("screen"):
+                self.panel.note("Using your screen for a moment", f"{self.text}\nWin+Shift+Esc stops it at once.")
+        elif self.state == "asks":
+            self.now.set_text(m["question"])
+            if m["choice"]:
+                self.offer(("Yes, do it", lambda: self.reply(True)), ("No", lambda: self.reply(False)))
+                self.panel.note(m["question"], self.text, {"yes": ("Yes, do it", lambda: self.reply(True)), "no": ("No", lambda: self.reply(False))}, stay=True)
+            else:
+                self.offer(("Answer", lambda: self.panel.answer_job(self)), ("Stop", self.stop))
+                self.panel.note(m["question"], self.text, {"answer": ("Answer", lambda: self.panel.answer_job(self))}, stay=True)
+        elif self.state == "waits":
+            self.frame.hide()
+            self.now.set_text(m["why"])
+            now = ("Now", lambda: self.panel.brain.order(now=self.number))
+            if m.get("later"):
+                self.offer(now, ("Cancel", self.stop))
+            else:
+                self.offer(now, ("When I'm away", self.away), ("Cancel", self.stop))
+                self.panel.note("I need your screen for this", f"{self.text}\n{m['why']}", {"now": ("Now", now[1]), "away": ("When I'm away", self.away)}, stay=True)
+        elif self.state in self.ENDED:
+            self.frame.hide()
+            self.url = m.get("url") or ""
+            self.now.set_text(m.get("said") or "Done")
+            pairs = [("Open on my screen", self.open_url)] if self.url else []
+            self.offer(*pairs, *([("That was wrong", self.wrong)] if m.get("learned") else []), ("Clear", self.drop))
+            if self.state != "stopped":
+                self.panel.note({"done": "Done", "failed": "That did not work"}[self.state] + ": " + self.text, m.get("said") or "",
+                                {"open": ("Open", self.open_url)} if self.url else {})
+
+
+# ------------------------------------------------------------------ the ear (its own process)
+class Ear:
+    def __init__(self, on):
+        self.on, self.proc, self.ready, self.want, self.how = on, None, False, False, "listen"
+
+    @staticmethod
+    def there():
+        return (EAR / "bin/python").exists() and (EAR / "model/decoder.int8.onnx").exists()
+
+    def start(self):
+        if self.proc and self.proc.poll() is None or not self.there():
+            return
+        self.ready = False
+        words = brain.STORE / "words.txt"              # it hears names better when it knows them
+        apps = sorted({i.get_display_name().split(" (")[0] for i in Gio.AppInfo.get_all() if i.should_show()}, key=len)[:20]
+        names = my_words()
+        words.write_text("\n".join(names + ["YouTube", "Claude", "Brave", "GitHub", "Google", "WhatsApp", "LinkedIn", "Brawlhalla"] + apps) + "\n")
+        self.proc = subprocess.Popen([sys.executable, BRAIN, "--boxed", str(EAR / "bin/python"), str(Path(__file__).resolve().with_name("s10-hand-ear")), str(EAR), *(["--now"] if self.want else [])],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True, bufsize=1)
+        threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
+
+    def read(self, proc):
+        for line in proc.stdout:
+            try:
+                GLib.idle_add(self.got, json.loads(line))
+            except ValueError:
+                pass
+        code = proc.wait()
+        if code:
+            GLib.idle_add(self.got, {"error": "My ears stopped. Type it, or press the microphone again"})
+
+    def got(self, message):
+        if "ready" in message:
+            self.ready = True
+            if self.want:
+                self.order(self.how)
+        if self.want:
+            self.want = not ("heard" in message and self.how == "listen" or "error" in message)
+            self.on(message)
+        return False
+
+    def order(self, word):
+        try:
+            self.proc.stdin.write(word + "\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def listen(self, how="listen"):
+        """how: "listen" for one sentence, "stay" until stop()."""
+        self.want, self.how = True, how
+        self.start()
+        if self.ready:
+            self.order(how)
+
+    def quit(self):
+        if self.proc:
+            self.order("bye")
+            self.proc, self.ready, self.want = None, False, False
+
+    def stop(self, word="cancel"):
+        if self.want and self.ready:
+            self.order(word)
+        if word == "cancel":
+            self.want = False
+
+
+def my_words():
+    try:
+        return [w for w in (brain.STORE / "my-words.txt").read_text().splitlines() if w]
+    except OSError:
+        return []
+
+
+def clip(text):
+    subprocess.run(["wl-copy", "--type", "text/plain;charset=utf-8"], input=text, text=True, check=True, timeout=3)
+    return {"lines": len(text.splitlines()), **({"text": text} if len(text.encode()) < 900_000 else {})}
+
+
+def clip_text():
+    """The text you copied last, or nothing when it is a picture or a password."""
+    kinds = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=2).stdout
+    if "text/plain" not in kinds or "passwordManagerHint" in kinds or "image/" in kinds:
+        return {}
+    text = subprocess.run(["wl-paste", "-n", "--type", "text/plain;charset=utf-8"], capture_output=True, text=True, errors="replace", timeout=3).stdout
+    return {"text": text} if 0 < len(text.encode()) < 900_000 else {}
+
+
+def results(page):
+    """The videos in the source of a YouTube results page: [{id, title, views, seconds, days}]. No Shorts, no advertisements."""
+    start = re.search(r"""ytInitialData["']?\]?\s*=\s*(?=\{)""", page)
+    data = json.JSONDecoder().raw_decode(page[start.end():])[0] if start else {}
+    found, many = [], {"k": 1e3, "m": 1e6, "b": 1e9}
+
+    def words(part):
+        if isinstance(part, dict):
+            return part.get("simpleText") or part.get("content") or "".join(str(r.get("text", "")) for r in part.get("runs", []))
+        return ""
+
+    def add(number, title, notes):
+        text = " | ".join(notes)
+        views = re.search(r"([\d.,]+) ?([KMB])? views", text, re.I)
+        clock = re.search(r"\b(?:(\d+):)?(\d{1,2}):(\d{2})\b", text)
+        age = re.search(r"(\d+) ?(second|sec|minute|min|hour|hr|day|week|wk|month|mo|year|yr|[hdwy])s?\.? ago", text)
+        found.append({"id": number, "title": title, "views": views[0] if views else "",
+                      "count": int(float(views[1].replace(",", "")) * many.get((views[2] or "").lower(), 1)) if views else 0,
+                      "seconds": int(clock[1] or 0) * 3600 + int(clock[2]) * 60 + int(clock[3]) if clock else 0,
+                      "days": int(age[1]) * {"s": 0, "mi": 0, "h": .04, "d": 1, "w": 7, "mo": 30, "y": 365}[age[2][:2] if age[2][0] == "m" else age[2][0]] if age else 1e6})
+
+    def texts(part):
+        if isinstance(part, dict):
+            for key, value in part.items():
+                yield from [value] if key in ("content", "text", "simpleText") and isinstance(value, str) else texts(value)
+        elif isinstance(part, list):
+            for value in part:
+                yield from texts(value)
+
+    def walk(part):
+        if isinstance(part, list):
+            for value in part:
+                walk(value)
+        elif isinstance(part, dict):
+            for key, value in part.items():
+                if key == "videoRenderer" and value.get("videoId"):
+                    add(value["videoId"], words(value.get("title")), [words(value.get(k)) for k in ("viewCountText", "lengthText", "publishedTimeText")])
+                elif key == "lockupViewModel" and "VIDEO" in str(value.get("contentType")) and value.get("contentId"):
+                    about = (value.get("metadata") or {}).get("lockupMetadataViewModel") or {}
+                    add(value["contentId"], words(about.get("title")), list(texts(about.get("metadata"))) + list(texts(value.get("contentImage"))))
+                elif key not in ("adSlotRenderer", "reelShelfRenderer", "shortsLockupViewModel", "secondaryContents"):
+                    walk(value)
+    walk(data.get("contents") or {})
+    return [v for i, v in enumerate(found) if v["title"] and v["id"] not in {o["id"] for o in found[:i]}]
+
+
+def choose(videos, which):
+    """which: a number, most (viewed), new, long or short."""
+    if which == "recent":                              # the best match of the last year
+        return next((v for v in videos if v["days"] <= 365), None) or choose(videos, "new")
+    if which.isdigit():
+        return videos[int(which) - 1] if 0 < int(which) <= len(videos) else None
+    key = {"most": lambda v: -v["count"], "new": lambda v: v["days"], "long": lambda v: -v["seconds"], "short": lambda v: v["seconds"] or 1e9}[which]
+    return min(videos, key=key, default=None)
+
+
+FOUND = {}                                            # the last searches: (when, videos). "Play another one" needs no second look
+
+
+def search(words):
+    """Asks YouTube for its results, as a browser that is not signed in would. Only your search words go out. Now and then it answers without results: once more then."""
+    at, videos = FOUND.get(words, (0., []))
+    if videos and time.monotonic() - at < 600:
+        return videos
+    url = "https://www.youtube.com/results?hl=en&gl=IN&search_query=" + urllib.parse.quote_plus(words)
+    ask = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36",
+                                               "Accept-Language": "en", "Cookie": "SOCS=CAI"})
+    for turn in range(3):
+        if turn:
+            time.sleep(.4)
+        try:
+            with urllib.request.urlopen(ask, timeout=6 if turn else 5) as answer:
+                videos = results(answer.read(6_000_000).decode(errors="replace"))
+        except (OSError, ValueError):
+            if turn:
+                raise
+        if videos:
+            for old in list(FOUND)[:-7]:
+                FOUND.pop(old, None)
+            FOUND[words] = time.monotonic(), videos
+            break
+    return videos
+
+
+def youtube(words, which, skip=()):
+    """Chooses the video among the results."""
+    video = choose([v for v in search(words) if not any(url.endswith("=" + v["id"]) for url in skip)], which)
+    return {"url": "https://www.youtube.com/watch?v=" + video["id"], "title": video["title"], "views": video["views"]} if video and re.fullmatch(r"[\w-]{6,20}", video["id"]) else {}
+
+
+def playing():
+    """Does any player play?"""
+    rows = subprocess.run(["playerctl", "-a", "status"], capture_output=True, text=True, timeout=2).stdout.split()
+    return {"state": "playing" if "Playing" in rows else "paused" if rows else "unknown"}
+
+
+def press_paste(window):
+    """The last way to paste: Ctrl+V, and only Ctrl+V, into the window the brain has just clicked in. Never into a terminal."""
+    here = json.loads(subprocess.run(["niri", "msg", "-j", "focused-window"], capture_output=True, text=True, timeout=3).stdout or "null") or {}
+    if here.get("id") != window or re.search(r"ghostty|konsole|alacritty|kitty|foot|term", str(here.get("app_id")), re.I):
+        return {"error": "another window is in front"}
+    done = subprocess.run(["wtype", "-M", "ctrl", "-s", "20", "-k", "v", "-s", "20", "-m", "ctrl"], capture_output=True, timeout=3)
+    return {"observed": "sent"} if not done.returncode else {"error": "wtype failed"}
+
+
+DANGER = re.compile(r"\b(?:sudo|doas|pkexec|rm|rmdir|dd|mkfs\S*|shred|wipefs|parted|fdisk|pacman|yay|chown|kill|pkill|systemctl|reboot|shutdown|eval|ssh|scp)\b|\bgit (?:push|reset|clean)\b|\bchmod -R\b"
+                    r"|\b(?:curl|wget)\b[^\n]*\|\s*\w*sh\b|>\s*/(?:dev|etc|boot|usr)|base64\b[^\n]*\|", re.I)
+
+
+def plain(text):
+    """What a terminal shows, without colours, and with progress bars as their last state."""
+    text = re.sub(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_()][0-9A-B]?)", "", text)
+    lines = [line.rstrip("\r").split("\r")[-1].rstrip() for line in text.split("\n")]
+    return "\n".join(line for line in lines if not line.startswith(("Script started on", "Script done on"))).strip("\n")
+
+
+def direct(text, commands, folder):
+    """What you said instead of yes, for example "only the second one" or "in Demo-Project": (commands, folder), or None when it is not understood."""
+    if hit := re.search(r"\bonly (?:the )?(\w+)", text, re.I):
+        n = brain.nth(hit[1])
+        return ([commands[n - 1 if n < 9 else -1]], folder) if n and (n <= len(commands) or n == 9) else None
+    if hit := re.search(r"\bskip (?:the )?(\w+)", text, re.I):
+        n = brain.nth(hit[1])
+        return ([c for i, c in enumerate(commands, 1) if i != n], folder) if n and n <= len(commands) and len(commands) > 1 else None
+    if hit := re.search(r"\b(?:in|from|path|folder|directory)(?: is)?(?: the| my)? (?:folder |path |directory )?([~/\w. -]+?)(?: folder| directory)?(?:[, ]+(?:please|instead))?[.!]?$", text.strip(), re.I):
+        name = hit[1].strip()
+        same = lambda n: re.sub(r"[\W_]", "", n.lower())      # noqa: E731  "demo project" is Demo-Project
+        places = [Path(name).expanduser()] if name[0] in "~/" else [p for base in (Path.home(), Path.home() / "Documents", Path.home() / "Downloads") if base.is_dir()
+                                                                 for p in base.iterdir() if same(p.name) == same(name)]
+        return next(((commands, p) for p in places if p.is_dir()), None)
+    return None
+
+
+def terminal():
+    return next((t for t in ("ghostty", "kitty", "alacritty", "foot", "konsole") if shutil.which(t)), "xterm")
+
+
+def run_in_terminal(commands, folder, stopped):
+    """Runs them one after the other in a new terminal that you see, waits until they are done and returns what they wrote."""
+    place = Path(tempfile.mkdtemp(prefix="s10-run-", dir=os.environ.get("XDG_RUNTIME_DIR")))
+    steps = []
+    for i, (shell, command) in enumerate(commands):
+        (place / f"{i}").write_text(command + "\n")
+        steps.append(f"printf '\\033[1m❯ %s\\033[0m\\n' {shlex.quote(command)}; script -qefc {shlex.quote(f'{shell} {place}/{i}')} {place}/{i}.out; code=$?; [ $code = 0 ] || end")
+    (place / "all.sh").write_text(f"end() {{ echo $code > {place}/code.new; mv {place}/code.new {place}/code; [ $code = 0 ] && {{ printf '\\n\\033[2mDone. This window closes itself.\\033[0m'; read -r -t 6 _; exit; }}; printf '\\n\\033[2mFinished (%s). Press Enter to close.\\033[0m' $code; read -r _; exit; }}\n"
+                                  f"trap 'code=closed; echo closed > {place}/code; exit' HUP TERM\ncd {shlex.quote(str(folder))} || {{ code=1; end; }}\n" + "\n".join(steps) + "\nend\n")
+    try:
+        subprocess.run(["niri", "msg", "action", "spawn", "--", terminal(), "-e", "bash", str(place / "all.sh")], check=True, capture_output=True, timeout=5)
+        while not (place / "code").exists():
+            if stopped():
+                return {"error": "Stopped. The command may still run in its terminal."}
+            time.sleep(.15)
+        code, parts = (place / "code").read_text().strip(), []
+        for i, (_, command) in enumerate(commands):
+            if (place / f"{i}.out").exists():
+                out = plain((place / f"{i}.out").read_text(errors="replace"))
+                parts.append(f"❯ {command}\n{out if len(out) < 60_000 else out[:20_000] + chr(10) + '[... the middle is left out ...]' + chr(10) + out[-40_000:]}")
+        return {"text": "\n\n".join(parts) + ("" if code == "0" else f"\n\n(ended with: {code})"), "code": int(code) if code.lstrip("-").isdigit() else code}
+    except (OSError, subprocess.SubprocessError) as why:
+        return {"error": f"The terminal did not start ({type(why).__name__})."}
+    finally:
+        shutil.rmtree(place, ignore_errors=True)
+
+
+OPENS = {".pdf", ".docx", ".doc", ".odt", ".xlsx", ".xls", ".ods", ".csv", ".pptx", ".ppt", ".odp", ".txt", ".md", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".wav", ".zip", ".epub", ".ipynb"}
+
+
+def newest():
+    """The newest file in Downloads, if it is one that is only looked at. Nothing that could start a program."""
+    folder = Path.home() / "Downloads"
+    files = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")] if folder.is_dir() else []
+    last = max(files, key=lambda p: p.stat().st_mtime, default=None)
+    if last and last.suffix.lower() not in OPENS:
+        return {"error": f"The newest file is {last.name}. I don't open that kind by voice."}
+    return {"path": str(last)} if last else {}
+
+
+def downloaded(since, wait=30):
+    """Names of the files that arrived in Downloads since then, once they are complete."""
+    folder, end = Path.home() / "Downloads", time.time() + wait
+    while time.time() < end:
+        new = [p for p in folder.iterdir() if p.stat().st_mtime >= since - 1] if folder.is_dir() else []
+        if new and not any(p.suffix in (".part", ".crdownload", ".tmp") for p in new):
+            time.sleep(.8)                             # there may be more than one
+            return {"names": sorted(p.name for p in folder.iterdir() if p.stat().st_mtime >= since - 1)}
+        time.sleep(.4)
+    return {"names": []}
+
+
+PROMPT = re.compile(r"^\s*[❯➜λ]\s?(.*)$|^\S*[$#] (.*)$")
+
+
+def last_output(text, last=1):
+    """(the text, how many commands) of the last commands in a terminal. One command: only its output. More: each command with its output,
+    so that it is clear what belongs to what. Without a prompt: the last 200 lines."""
+    lines = text.rstrip().splitlines()
+    marks = [(i, (hit[1] or hit[2] or "").strip()) for i, line in enumerate(lines) if (hit := PROMPT.match(line))]
+    asked = [i for i, command in marks if command]
+    if not asked:
+        return "\n".join(lines[-200:]).strip("\n"), 0
+    blocks = []
+    for first in asked[-last:]:
+        end = next((i for i, _ in marks if i > first), len(lines))
+        out = lines[first + 1:end]
+        if end < len(lines) and out:                   # the line above a prompt belongs to it: "~ took 5s"
+            out = out[:-1]
+        blocks.append((lines[first].strip(), "\n".join(out).strip("\n")))
+    if len(blocks) == 1:
+        return blocks[0][1] or blocks[0][0], 1
+    return "\n\n".join(f"{command}\n{out}".strip() for command, out in blocks), len(blocks)
+
+
+def terminal_text(last=1, lines=0, whole=False):
+    """Copies the terminal's text. Ghostty writes its history to a file on one fixed shortcut (config: write_screen_file).
+    That shortcut is the only thing ever pressed in a terminal, and only by this function."""
+    ask = lambda *a: json.loads(subprocess.run(["niri", "msg", "-j", *a], capture_output=True, text=True, timeout=3).stdout or "null")      # noqa: E731
+    windows = [w for w in ask("windows") or [] if "ghostty" in str(w.get("app_id")).lower()]
+    if not windows:
+        return {"error": "No Ghostty terminal is open."}
+
+    def used(w):
+        t = w.get("focus_timestamp") or {}
+        return w.get("is_focused", False), t.get("secs", 0), t.get("nanos", 0)
+    window = max(windows, key=used)
+    subprocess.run(["niri", "msg", "action", "focus-window", "--id", str(window["id"])], capture_output=True, timeout=3)
+    for _ in range(25):
+        if (ask("focused-window") or {}).get("id") == window["id"]:
+            break
+        time.sleep(.02)
+    else:
+        return {"error": "The terminal did not come to the front."}
+    began = time.time()
+    try:
+        done = subprocess.run(["wtype", "-M", "ctrl", "-M", "shift", "-M", "alt", "-k", "F12", "-m", "alt", "-m", "shift", "-m", "ctrl"], capture_output=True, timeout=3)
+    except FileNotFoundError:
+        return {"error": "wtype is missing. Run: s10-hand-setup"}
+    if done.returncode:
+        return {"error": "The terminal could not be asked for its text."}
+    for _ in range(50):
+        time.sleep(.03)
+        name = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True, timeout=2).stdout.strip()
+        path = Path(name) if name.startswith("/") and "\n" not in name else None
+        if path and path.is_file() and path.stat().st_uid == os.getuid() and path.stat().st_mtime > began - 2:
+            text = path.read_text(errors="replace")
+            path.unlink(missing_ok=True)                # your history does not stay in /tmp
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+            text, many = (text.strip("\n"), 0) if whole else ("\n".join(text.rstrip().splitlines()[-lines:]), 0) if lines else last_output(text, last)
+            return {**clip(text), "commands": many} if text.strip() else {"error": "The terminal is empty."}
+    return {"error": "The terminal did not give its text. Open a new terminal window once, so that it reads its new settings."}
+
+
+# ------------------------------------------------------------------ the brain (its own process)
+class Brain:
+    def __init__(self, on):
+        self.on, self.proc, self.boxed = on, None, False
+
+    def start(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        self.proc = subprocess.Popen([sys.executable, BRAIN, "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
+        self.order(apps=Panel.apps())
+
+    def read(self, proc):
+        for line in proc.stdout:
+            try:
+                GLib.idle_add(self.on, json.loads(line))
+            except ValueError:
+                pass
+        proc.wait()
+        GLib.idle_add(self.on, {"gone": True})
+
+    def order(self, **what):
+        self.start()
+        try:
+            self.proc.stdin.write(json.dumps(what) + "\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+
+STOP = {"stop", "stop it", "stop that", "cancel", "cancel it", "cancel that", "never mind", "nevermind", "abort", "forget it", "stop everything", "stop the task", "stop working"}
+BYE = {"thanks", "thank you", "that s all", "that is all", "bye", "goodbye", "go to sleep", "stop listening", "close yourself", "done"}
+YES = {"yes", "yes yes", "yes do it", "do it", "go ahead", "yes go ahead", "send it", "yes send it", "yes please", "haan"}      # no "ok" or "yeah": you say those to others too
+NO = {"no", "nope", "stop", "cancel", "do not", "don t", "no don t", "nahi", "beda"}
+CORRECT = re.compile(r"(?:no|not|actually|instead|i meant?|sorry|wrong)\b[, ]*(.*)", re.I)
+AWAKE, LONGER = 20, 90                                 # seconds without a word until the microphone goes off: nothing to do; while it works
+
+
+def noise():
+    """Who else uses the sound right now: ("out",) something plays, ("in",) a call uses the microphone."""
+    found = []
+    for kind, name in (("sink-inputs", "out"), ("source-outputs", "in")):
+        try:
+            rows = json.loads(subprocess.run(["pactl", "-f", "json", "list", kind], capture_output=True, text=True, timeout=2).stdout or "[]")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        for row in rows:
+            who = " ".join(str(v) for k, v in (row.get("properties") or {}).items() if k in ("application.name", "node.name", "application.process.binary", "media.class")).lower()
+            if not row.get("corked") and not row.get("mute") and not re.search(r"easyeffects|cava|parec|s10-|peak|monitor|pavucontrol|speech-dispatcher", who):
+                found.append(name)
+                break
+    return found
+
+
+class Players:
+    """Music and videos pause while you speak, and go on after it."""
+
+    def __init__(self):
+        self.paused = []
+
+    def quiet(self):
+        try:
+            rows = subprocess.run(["playerctl", "-a", "-f", "{{playerInstance}}\t{{status}}", "status"], capture_output=True, text=True, timeout=2).stdout.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            return
+        self.paused = [r.split("\t")[0] for r in rows if r.endswith("\tPlaying")]
+        for player in self.paused:
+            subprocess.run(["playerctl", "-p", player, "pause"], stderr=subprocess.DEVNULL, timeout=2)
+
+    def go_on(self):
+        for player in self.paused:
+            subprocess.run(["playerctl", "-p", player, "play"], stderr=subprocess.DEVNULL, timeout=2)
+        self.paused = []
+
+
+# ------------------------------------------------------------------ the panel
+class Panel:
+    """Three sizes. talk: a pill that listens and never takes your keyboard. full: a click on it, to type and for the settings.
+    mini: only the drop, while something still works in the background."""
+    WIDE = {"talk": 408, "full": WIDTH, "mini": FACE + 16}
+
+    def __init__(self, app):
+        self.app, self.stage = app, SimpleNamespace(app=app)
+        self.goal, self.mode, self.timer, self.answer = 0., "talk", 0, False
+        self.model, self.memory, self.goal_said, self.lesson = None, brain.Memory(), "", ""
+        self.choice, self.task, self.left = False, "", 0      # left: requests that are not done yet
+        self.mic_on = self.speaking = self.stay = self.first = self.held = False
+        self.until, self.noisy, self.players, self.step_text = 0., 0, Players(), ""
+        self.win = kit.Stage.layer(self.stage, Layer.Edge.TOP)
+        Layer.set_namespace(self.win, "s10-hand")
+        self.win.set_size_request(WIDTH + 2 * Island.ROOM, -1)
+        self.win.connect("key-press-event", self.key)
+        self.card = Island(self.win, self.moved)
+        self.card.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.card.connect("button-press-event", self.pressed)
+        self.win.add(self.card)
+        self.build()
+        self.pointer = Pointer(self.stage)
+        threading.Thread(target=open_eyes, daemon=True).start()
+        self.bell = 0
+        GLib.timeout_add(4000, self.ring)
+        self.ear = Ear(self.heard)
+        self.brain, self.spot, self.past, self.back = Brain(self.told), None, [], 0
+        self.jobs, self.idle, self.asked_job, self.peeking = {}, None, None, 0
+        self.sheet, self.ghostly = None, False
+        self.slot, self.click, self.stopped = None, False, False
+        self.fresh, self.held_at, self.hands = False, 0., None
+        self.brain.start()
+
+    @staticmethod
+    def apps():
+        return [(i.get_id() or "", i.get_display_name() or "", ";".join(i.get_keywords() or ()) if hasattr(i, "get_keywords") else "")
+                for i in Gio.AppInfo.get_all() if i.should_show()]
+
+    def build(self):
+        self.face, self.wave = Face(), Wave()
+        self.entry = Gtk.Entry(placeholder_text="Type what to do", has_frame=False, hexpand=True)
+        kit.on_enter(self.entry, lambda: self.go(self.entry.get_text()))
+        self.entry.connect("changed", self.typed)
+        self.now, self.step = kit.label("", "now"), kit.label("", "step")
+        self.now.set_max_width_chars(24)               # one width: long tasks end in dots
+        self.step.set_max_width_chars(28)
+        lines = kit.box(True, 2, self.now, self.step)
+        lines.set_valign(Gtk.Align.CENTER)
+        self.top = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=180, hexpand=True, valign=Gtk.Align.CENTER)
+        for name, page in (("hear", self.wave), ("work", lines), ("write", self.entry)):
+            self.top.add_named(page, name)
+        self.mic, self.stop, self.gear = kit.button("", self.mic_click, "hear"), kit.button("", self.halt, "quiet"), kit.button("", self.settings, "quiet")
+        for b, tip, names in ((self.mic, "Talk", ("audio-input-microphone",)), (self.stop, "Stop", ("window-close",)),
+                              (self.gear, "Your instructions and what it remembers", ("emblem-system", "preferences-system"))):
+            b.set_image(kit.icon(*names, size=17))
+            b.set_always_show_image(True)
+            b.set_tooltip_text(tip)
+        self.bad = kit.button("Wrong?", self.was_wrong, "quiet")
+        for b in (self.bad, self.stop, self.mic, self.gear):
+            b.set_valign(Gtk.Align.CENTER)
+            b.set_can_focus(False)
+            b.set_no_show_all(True)
+        row = kit.box(False, 12, self.face)
+        row.pack_start(self.top, True, True, 0)
+        self.side = kit.box(False, 4, self.bad, self.stop, self.mic, self.gear)
+        row.pack_start(self.side, False, False, 0)
+        self.words = kit.label("", "words", wrap=True)
+        self.words.set_max_width_chars(38)
+        self.word_fold = Fold(self.words)
+        self.chips = kit.box(False, 8)
+        self.job_list = kit.box(True, 8)
+        self.asks = kit.label("", "asks", wrap=True)
+        self.yes, self.no = kit.button("Yes, do it", lambda *_: self.reply(True), "go"), kit.button("No", lambda *_: self.reply(False))
+        answers = kit.box(False, 8, self.yes, self.no)
+        self.asks.set_max_width_chars(38)
+        self.ask_fold = Fold(kit.box(True, 10, self.asks, answers))
+        self.said = kit.label("", "said", wrap=True)
+        self.said.set_max_width_chars(40)
+        self.said.set_selectable(True)
+        self.said.set_can_focus(False)
+        self.end_fold, self.chip_fold, self.job_fold, self.more = Fold(self.said), Fold(self.chips), Fold(self.job_list), Fold(self.make_settings())
+        self.steps = kit.box(True, 5)
+        self.plan_fold = Fold(self.steps)
+        self.folds = (self.plan_fold, self.word_fold, self.ask_fold, self.end_fold, self.chip_fold, self.job_fold, self.more)
+        for fold in self.folds:
+            fold.get_child().set_margin_top(8)
+            fold.get_child().set_margin_start(8)
+            fold.get_child().set_margin_end(8)
+            fold.get_child().set_margin_bottom(8)
+        self.page = kit.add_class(kit.add_class(kit.box(True, 0, row, *self.folds), "page"), "hand")
+        self.card.hold(self.page)
+
+    def size(self, mode):
+        """Changes what is on show. The pill flows to the new size by itself."""
+        self.mode = mode
+        self.page.set_size_request(self.WIDE[mode], -1)
+        full = mode == "full"
+        self.top.set_visible(mode != "mini")
+        self.side.set_visible(mode != "mini")
+        if not full:
+            self.chip_fold.reveal(False)
+            self.more.reveal(False)
+        self.job_fold.reveal(full and bool(self.jobs) and not self.more.get_reveal_child())
+        if mode == "mini":
+            for fold in self.folds:
+                fold.reveal(False)
+        self.view()
+
+    def view(self):
+        """What the first line shows now, in the order of what matters to you."""
+        working = self.left > 0
+        full, running = self.mode == "full", any(j.state == "running" for j in self.jobs.values())
+        name = "hear" if self.speaking or self.mic_on and not working and not self.now.get_text() else "write" if full and not self.mic_on else "work"
+        self.top.set_visible_child_name(name)
+        self.stop.set_visible(working and not self.speaking)
+        self.mic.set_visible(full and not working or not self.speaking and not working or self.mic_on)
+        self.gear.set_visible(full and not working and not self.answer)
+        kit.add_class(self.mic, "live", self.mic_on)
+        mood = "ask" if self.answer else "listen" if self.speaking or name == "hear" else "think" if working or running and self.mode == "mini" else None
+        if mood and self.face.mood != mood and not (mood == "think" and self.face.mood == "act"):
+            self.face.feel(mood)
+        self.card.show_light(1. if self.speaking or name == "hear" else .8 if working or self.answer else .55 if running and self.mode == "mini" else .22 if self.mic_on else 0.,
+                             (working or running and self.mode == "mini") and not self.speaking and not self.answer)
+
+    def tell_line(self, text, step=""):
+        self.now.set_text(text)
+        self.now.set_tooltip_text(text)
+        self.step.set_text(step)
+        self.step.set_visible(bool(step))
+
+    def caption(self, text, faint=False):
+        if text:
+            self.words.set_text(text)
+        kit.add_class(self.words, "faint", faint)
+        self.word_fold.reveal(bool(text) and self.mode != "mini")
+
+    def show_plan(self, steps):
+        """What it is going to do, as a list: done, now, to come."""
+        for old in self.steps.get_children():
+            old.destroy()
+        for text in steps:
+            line = kit.label("", "plan")
+            line.set_max_width_chars(40)
+            line.what = text[:1].upper() + text[1:].rstrip(".")
+            self.steps.pack_start(line, False, False, 0)
+        self.show_step(0)
+        self.steps.show_all()
+        self.plan_fold.reveal(self.mode != "mini")
+
+    def show_step(self, at, bad=False):
+        for i, line in enumerate(self.steps.get_children()):
+            line.bad = i == at and bad or i <= at and getattr(line, "bad", False)
+            line.set_text(f"{'✕' if line.bad else '✓' if i < at else '●' if i == at else '○'}  {line.what}")
+            kit.add_class(line, "now", i == at)
+            kit.add_class(line, "past", i < at)
+
+    def show_chips(self):
+        """What you used last and the commands you taught it, one click away. Examples until there are any."""
+        for child in self.chips.get_children():
+            child.destroy()
+        memory = brain.Memory().data
+        self.past = memory["recent"]
+        offer = list(memory["phrases"])[-2:] + self.past[::-1] + ["What is on my screen?", "Open Brave", "Volume 40"]
+        shown, room = [], 54
+        for text in offer:
+            if text.lower() not in shown and len(text) <= 30 and len(text) + 4 <= room and len(shown) < 4:
+                shown.append(text.lower())
+                room -= len(text) + 4
+                chip = kit.button(text[:1].upper() + text[1:], lambda t=text: self.go(t), "chip")
+                chip.set_can_focus(False)
+                self.chips.pack_start(chip, False, False, 0)
+        self.chips.show_all()
+        self.chip_fold.reveal(True)
+
+    # ---- settings: your words, in your files
+    def make_settings(self):
+        self.wishes = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False)
+        self.wishes.set_size_request(-1, 84)
+        paper = kit.add_class(kit.box(True, 0, self.wishes), "paper")
+        self.facts = kit.box(True, 2)
+        self.about = kit.label("", "dim", wrap=True)
+        keep, folder = kit.button("Save", self.save_settings, "go"), kit.button("Forget what worked", self.forget)
+        buttons = kit.box(False, 10, folder, kit.button("Sign in to websites", self.sign_in))
+        buttons.pack_end(keep, False, False, 0)
+        self.names = Gtk.Entry(placeholder_text="Rahul, the name of your university, ...")
+        inside = kit.box(True, 8, kit.label("What it should always do"), paper, kit.label("Names it should hear right"),
+                         kit.add_class(kit.box(True, 0, self.names), "paper"), kit.label("What you told it (say: remember that ...)"), self.facts, buttons, self.about)
+        inside.set_margin_top(14)
+        inside.set_margin_start(6)
+        inside.set_margin_end(6)
+        return inside
+
+    def settings(self, on=None):
+        on = not self.more.get_reveal_child() if on is None else on
+        self.mic_off()
+        if self.mode != "full":
+            self.size("full")
+        self.focus(True)
+        if on:
+            for fold in (self.chip_fold, self.word_fold, self.end_fold, self.job_fold):
+                fold.reveal(False)
+            self.memory = brain.Memory()
+            self.wishes.get_buffer().set_text(self.memory.wishes())
+            self.names.set_text(", ".join(my_words()))
+            self.list_facts()
+            count = len(self.memory.data["tasks"])
+            model = self.model or "not started yet"
+            self.about.set_text(f"Model: {model}. Knows {count} task{'s' * (count != 1)} that worked. "
+                                + ("Its mind and ears are locked in: they cannot open your Documents or Downloads, or reach the internet." if self.brain.boxed else "The lock-box is not on."))
+        else:
+            self.entry.grab_focus()
+            self.show_chips()
+        self.more.reveal(on)
+        self.view()
+
+    def list_facts(self):
+        for child in self.facts.get_children():
+            child.destroy()
+        for fact in self.memory.data["facts"] or ["Nothing yet"]:
+            line = kit.label(fact, "" if self.memory.data["facts"] else "dim", wrap=True)
+            row = kit.box(False, 8, line)
+            row.set_child_packing(line, True, True, 0, Gtk.PackType.START)
+            if self.memory.data["facts"]:
+                row.pack_end(kit.button("Forget", lambda *_, f=fact: self.drop_fact(f), "quiet"), False, False, 0)
+            self.facts.pack_start(row, False, False, 0)
+        self.facts.show_all()
+
+    def drop_fact(self, fact):
+        self.memory.data["facts"] = [f for f in self.memory.data["facts"] if f != fact]
+        self.memory.save()
+        self.list_facts()
+
+    def forget(self, *_):
+        self.memory.data["tasks"] = []
+        self.memory.save()
+        self.about.set_text("Forgotten. It starts learning again from zero.")
+
+    def save_settings(self, *_):
+        text = self.wishes.get_buffer()
+        words = text.get_text(text.get_start_iter(), text.get_end_iter(), False).strip()
+        brain.STORE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = brain.STORE / "instructions.txt"
+        path.write_text(words + "\n" if words else "")
+        path.chmod(0o600)
+        names = [w.strip() for w in self.names.get_text().split(",") if w.strip()]
+        if names != my_words():
+            (brain.STORE / "my-words.txt").write_text("\n".join(names) + "\n")
+            self.ear.quit()                            # it learns the new names when it wakes up
+        self.settings(False)
+
+    # ---- open and close
+    def toggle(self):
+        """Win+H: listen. Again: be quiet. What it is doing goes on; "stop" or the cross ends that."""
+        if not self.goal or self.mode == "mini":
+            self.open()
+        elif self.mic_on or self.mode == "full" and not self.left:
+            self.rest()
+        else:
+            self.talk()
+
+    def open(self, typing=False):
+        fresh = not self.goal
+        self.goal, self.lesson = 1., ""
+        for job in [j for j in self.jobs.values() if j.state in Job.ENDED][:-2]:      # the last two results stay until you clear them
+            self.drop(job)
+        if not self.left:
+            self.clear()
+            self.asked_job = None
+        self.win.show_all()
+        self.win.set_size_request(WIDTH + 2 * Island.ROOM, self.card.need())
+        self.size("talk")
+        self.card.reveal(True)
+        self.back = 0
+        if fresh:
+            self.brain.order(apps=self.apps())         # with what you installed since
+            self.brain.order(warm=True)                # loads the model while you are still speaking
+        self.pulse()
+        self.peek()
+        self.watch_hands(True)
+        if typing or not self.ear.there():
+            self.type()
+        else:
+            self.talk()
+
+    def type(self):
+        """The large panel, with the keyboard: you clicked on it, or pressed Win+Shift+H."""
+        self.mic_off()
+        if not self.left:
+            self.tell_line("")
+        self.end_fold.reveal(False)
+        self.size("full")
+        self.caption(f"Working on: {self.task}" if self.left else "", True)
+        self.focus(True)
+        self.entry.set_text("")
+        self.entry.set_placeholder_text("Your answer" if self.answer or self.asked_job else "Type what to do" if self.ear.there() else "Type what to do. The microphone installs the voice")
+        self.entry.grab_focus()
+        if not self.left and not self.answer and not self.asked_job:
+            self.show_chips()
+
+    def rest(self):
+        """Out of your way: gone, or only the drop while there is still work."""
+        self.mic_off()
+        self.focus(False)
+        self.quiet_timer()
+        if self.left or any(j.state in ("running", "asks") for j in self.jobs.values()):
+            self.size("mini")
+        else:
+            self.close()
+
+    def close(self):
+        self.mic_off()
+        if self.goal:
+            self.goal = 0.
+            self.focus(False)
+            self.caption("")
+            self.card.show_light(0.)
+            self.card.reveal(False)
+            if not self.left:
+                self.watch_hands(False)
+                self.brain.order(release=True)         # closed: it lets go of the desktop
+
+    def moved(self, moving):
+        """The pill has a new size: the window follows, and clicks next to the pill go to what is behind it."""
+        if moving:
+            if self.win.get_size_request()[1] < self.card.need():
+                self.win.set_size_request(WIDTH + 2 * Island.ROOM, self.card.need())
+            return
+        if not self.goal and self.card.open.value == 0:
+            self.win.hide()
+            return
+        if self.win.get_size_request()[1] != self.card.need():
+            self.win.set_size_request(WIDTH + 2 * Island.ROOM, self.card.need())
+            self.win.resize(WIDTH + 2 * Island.ROOM, self.card.need())
+        self.shape()
+
+    def shape(self):
+        window = self.win.get_window()
+        if not window:
+            return
+        x, y, w, h = self.card.rect()
+        area = cairo.RectangleInt(int(x), 0, int(w) + 1, int(y + h) + 1)
+        window.input_shape_combine_region(cairo.Region() if self.ghostly else cairo.Region(area), 0, 0)
+        screen = Gdk.Display.get_default().get_monitor(0).get_geometry()
+        spot = [int((screen.width - w) / 2) - 4, 0, int(w) + 8, int(h) + 70]      # so the brain does not read or press my own window
+        if spot != self.spot:
+            self.spot = spot
+            self.brain.order(panel=spot)
+
+    def pressed(self, _w, _ev):
+        """A click on the pill, next to its buttons."""
+        if self.mode != "full":
+            self.goal = 1.
+            self.type()
+        return True
+
+    def focus(self, on):
+        """Takes the keyboard without locking it: a click on any window gives it back, and the panel stays."""
+        mode = Layer.KeyboardMode
+        if self.sheet:
+            self.sheet.hide()
+        if not on:
+            Layer.set_keyboard_mode(self.win, mode.NONE)
+            return
+        if self.win.get_mapped() and self.win.is_active():
+            return
+        Layer.set_keyboard_mode(self.win, mode.ON_DEMAND)
+        self.win.hide()                                # niri gives the keyboard to a panel at the moment it appears
+        self.win.show()
+        self.card.go()
+        GLib.timeout_add(260, self.insist)
+
+    def insist(self):
+        """If the desktop did not give it the keyboard, it takes it. A clear sheet over the screen notices your next click elsewhere."""
+        if self.goal and self.mode == "full" and not self.win.is_active():
+            Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.EXCLUSIVE)
+            if not self.sheet:
+                edge = Layer.Edge
+                self.sheet = kit.Stage.layer(self.stage, edge.TOP, edge.BOTTOM, edge.LEFT, edge.RIGHT)
+                Layer.set_layer(self.sheet, Layer.Layer.TOP)      # above your windows, below the panel
+                self.sheet.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+                self.sheet.connect("button-press-event", self.relax)
+            self.sheet.show()
+        return False
+
+    def relax(self, *_):
+        self.sheet.hide()
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.ON_DEMAND)
+        return True
+
+    def key(self, _w, ev):
+        name = Gdk.keyval_name(ev.keyval)
+        if name in ("Up", "Down") and self.past and not self.left and not self.more.get_reveal_child():
+            self.back = max(0, min(len(self.past), self.back + (1 if name == "Up" else -1)))
+            self.entry.set_text(self.past[-self.back] if self.back else "")
+            self.entry.set_position(-1)
+            return True
+        if name == "Escape":
+            if self.answer:
+                self.reply(False)
+            elif self.more.get_reveal_child():
+                self.settings(False)
+            else:
+                self.rest()
+            return True
+        return False
+
+    def quiet_timer(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+
+    # ---- staying awake
+    def pulse(self):
+        self.until, self.still = time.monotonic() + AWAKE, 0
+        if not self.timer:
+            self.timer = GLib.timeout_add(1000, self.beat)
+
+    def beat(self):
+        """Once a second while it is awake: is somebody else making sound, and is it time to sleep?"""
+        if not self.goal or self.mode == "mini":
+            self.timer = 0
+            return False
+        self.still += 1
+        if self.answer and self.mic_on and not self.speaking and self.still > 45:      # the question stays, the microphone does not
+            self.mic_off()
+            self.view()
+        busy = self.left > 0 or any(j.state == "running" for j in self.jobs.values())
+        if self.mic_on and self.stay and not self.first:      # also while something speaks: a video does that without a pause
+            threading.Thread(target=lambda: GLib.idle_add(self.sounds, bool(noise())), daemon=True).start()
+        if self.speaking or self.answer or self.asked_job or self.mode == "full" and (self.entry.get_text() or self.more.get_reveal_child() or self.win.is_active()):
+            self.until = time.monotonic() + AWAKE
+        elif time.monotonic() > self.until + (LONGER - AWAKE if busy and self.mic_on else 0):
+            self.timer = 0
+            self.rest()
+            return False
+        return True
+
+    def sounds(self, on):
+        """A video or a call would be heard as your words. After two seconds of it the microphone goes off."""
+        self.noisy = self.noisy + 1 if on else 0
+        if self.noisy >= 2 and self.mic_on and self.stay and not self.first:
+            self.mic_off()
+            if not self.left:
+                self.caption("Something is playing, so I'm not listening. Win+H to talk", True)
+                self.until = time.monotonic() + 4
+            self.view()
+        return False
+
+    # ---- listening and typing
+    def talk(self, once=False):
+        """The microphone goes on and stays on, sentence after sentence. With music or a call on: one sentence, and the music waits."""
+        if not Ear.there():
+            return
+        self.pulse()
+        self.mic_on, self.first, self.noisy = True, True, 0
+        if not self.left and not self.answer:
+            self.tell_line("")
+            self.caption("")
+            self.end_fold.reveal(False)
+            self.bad.hide()
+        self.view()
+
+        def start():
+            loud = noise()
+            if loud:
+                self.players.quiet()
+            GLib.idle_add(self.listen, not loud and not once)
+        threading.Thread(target=start, daemon=True).start()
+
+    def listen(self, stay):
+        if self.mic_on:
+            self.stay = stay
+            self.ear.listen("stay" if stay else "listen")
+        else:
+            self.players.go_on()
+        return False
+
+    def mic_off(self):
+        if self.mic_on:
+            self.mic_on = self.speaking = False
+            self.ear.stop()
+            self.let_go()
+            self.players.go_on()
+
+    def let_go(self):
+        """You have finished speaking: the work goes on."""
+        if self.held:
+            self.held = False
+            self.brain.order(hold=False)
+
+    def mic_click(self, *_):
+        if not Ear.there():
+            self.close()
+            subprocess.Popen(["niri", "msg", "action", "spawn", "--", terminal(), "-e", "bash", str(Path(BRAIN).with_name("s10-hand-setup"))])
+        elif self.mic_on:
+            self.mic_off()
+            self.view()
+        else:
+            if self.mode == "full":                    # from typing to talking: you get your keyboard back
+                self.focus(False)
+                self.size("talk")
+            self.talk()
+
+    def typed(self, *_):
+        if self.entry.get_text():
+            self.mic_off()
+
+    def heard(self, m):
+        """What the ears say."""
+        if "level" in m:
+            self.wave.hear(m["level"], m.get("bands", ()))
+            if self.speaking:
+                self.card.voice = max(self.card.voice, m["level"])
+                self.card.go()
+        elif "speech" in m:
+            self.speaking = True
+            self.pulse()
+            if self.left or self.jobs:                 # it listens to you first, then it goes on
+                self.held, turn = True, time.monotonic()
+                self.held_at = turn
+                self.brain.order(hold=True)
+                GLib.timeout_add(3000, lambda: self.held_at == turn and self.let_go() and False)      # a long talk is not for me
+            self.caption("")
+            self.view()
+        elif "part" in m:
+            if self.mine(m["part"]):
+                self.caption(m["part"])
+            else:
+                self.let_go()                          # a video, or somebody else: the work goes on
+            if self.sure(m["part"]):
+                self.ear.order("done")
+        elif "heard" in m:
+            self.speaking, self.fresh, self.first = False, self.first, False
+            self.wave.hear(0.)
+            if not self.stay:
+                self.mic_on = False
+                self.players.go_on()
+            self.pulse()
+            self.spoken(m["heard"].strip())
+            self.let_go()
+            self.view()
+        elif "error" in m:
+            self.mic_off()
+            self.caption(m["error"], True)
+            self.view()
+
+    def mine(self, text):
+        """Could this be for me? The first sentence after Win+H always is."""
+        key = brain.Memory.key(text)
+        return self.first or self.answer or bool(self.lesson) or key in STOP | BYE or bool(CORRECT.match(text) and self.left) or brain.wanted(text)
+
+    def sure(self, text):
+        """A short command that is complete as it stands: no need to wait whether more comes."""
+        plain = brain.reflexes(text)
+        return brain.Memory.key(text) in STOP | (YES | NO if self.answer else set()) or bool(plain) and all(
+            k in ("volume", "brightness", "mute", "media", "timer", "desk", "screenshot", "workspace", "fullscreen", "paste", "pick", "sum", "niri", "tabno", "radio", "fact", "sorry") or k == "watch" and v.split("\n")[1] != "0" or k == "numbers" or k == "click" and v[0] == "#" for k, v in plain)
+
+    def spoken(self, text):
+        """A sentence of yours. While it works, it can be a stop, a correction, or the next task."""
+        key = brain.Memory.key(text)
+        if not text:
+            self.caption("" if self.stay or self.left else "I heard nothing", True)
+            if not self.stay and not self.left:
+                self.until = time.monotonic() + 2
+            return
+        if self.answer:
+            if not self.choice:
+                self.reply(text)
+            elif key in YES or key in NO or self.slot and key in ("run it", "run", "execute it", "execute"):
+                if self.click and key not in NO:
+                    self.caption("This one needs a click on Yes", True)
+                else:
+                    self.reply(key not in NO)
+            elif self.slot:
+                self.reply(text)
+            else:
+                self.caption("Say yes or no, or click", True)
+            return
+        if key in STOP and (self.left or self.jobs):
+            for job in self.jobs.values():
+                if job.state in ("running", "queued", "asks"):
+                    job.stop()
+            self.halt()
+            return
+        if key in BYE or key in STOP:
+            self.rest()
+            return
+        change = CORRECT.match(text)
+        if change and self.left:
+            self.brain.order(hint=text)
+            self.caption(f"Okay: {change[1] or text}", True)
+            return
+        if not self.lesson and not self.fresh and not brain.wanted(text):      # you were talking to somebody else, or a video was
+            self.caption("")
+            return
+        self.go(text, spoken=True)
+
+    # ---- working
+    def go(self, text, spoken=False):
+        text = text.strip()
+        if not text:
+            return
+        if self.asked_job:
+            self.asked_job.reply(text)
+            self.asked_job = None
+            self.rest()
+            return
+        if self.answer:
+            key = brain.Memory.key(text)
+            self.reply(key in YES or key in ("run", "run it") or (text if key not in NO else False) if self.choice else text)
+            return
+        if self.lesson:                                # you just said what it should have done
+            self.memory = brain.Memory()
+            goal, self.lesson = self.lesson, ""
+            try:
+                self.memory.remember(f'When asked "{goal}": {text}')
+                self.finish("Learned. I'll do it that way next time.", True, False)
+            except brain.Trouble as why:
+                self.finish(str(why), False, False)
+            return
+        self.left += 1
+        text = text[:1].upper() + text[1:]
+        if self.left == 1:
+            self.clear()
+            self.task = text.rstrip(".")
+            self.tell_line(self.task)
+        else:
+            self.caption(f"Next: {text}", True)
+        self.pulse()
+        if self.mode == "full":
+            self.focus(False)                          # your windows get the keyboard back: that is where it types
+            self.size("talk")
+        self.view()
+        self.brain.order(typing=False)                 # the Enter that sent this is no typing
+        GLib.timeout_add(20 if spoken else 120, lambda: self.brain.order(run=text) and False)
+
+    def told(self, message):
+        """What the brain says."""
+        if "job" in message:
+            self.job(message)
+        elif "peek" in message:
+            for job in self.jobs.values():
+                if job.state == "running" or job.state == "asks":
+                    job.view.show_picture(message["peek"])
+        elif "allow" in message:
+            self.tell_line(self.task, "Click Allow on the notification")
+        elif "service" in message:
+            threading.Thread(target=self.serve, args=(message,), daemon=True).start()
+        elif "begin" in message:
+            self.left = message["left"] + 1
+            self.task = message["begin"].rstrip(".")
+            self.plan_fold.reveal(False)
+            self.tell_line(self.task)
+            if not self.speaking:
+                self.caption("")
+            self.view()
+        elif "plan" in message:
+            self.show_plan(message["plan"])
+        elif "at" in message:
+            self.show_step(message["at"], message["bad"])
+        elif "say" in message:
+            self.tell_line(self.task, message["say"])
+            if self.left and not self.speaking and not self.answer:
+                self.face.feel("act")
+        elif "hand" in message:
+            self.pointer.go(*message["hand"])
+        elif "reminders" in message:
+            self.ring()
+        elif "marks" in message:
+            self.pointer.number(message["marks"])
+        elif "clear" in message:
+            self.pointer.gone()
+        elif "tap" in message:
+            self.pointer.tap()
+        elif "round" in message:
+            self.tell_line(self.task, f"Round {message['round']}" + (f" of {message['times']}" if message["times"] else ""))
+        elif "ghost" in message:
+            self.ghost(message["ghost"])
+        elif "question" in message:
+            self.show_question(message["question"], message["choice"])
+        elif "done" in message:
+            self.goal_said, self.left = message["goal"], message.get("left", 0)
+            self.finish(message["done"], message["good"], message["learned"])
+        elif "model" in message:
+            self.model = message["model"]
+        elif "ready" in message:
+            self.brain.boxed = message["boxed"]
+        elif "gone" in message:
+            for job in list(self.jobs.values()):
+                if job.state not in Job.ENDED:
+                    job.tell({"state": "failed", "said": "My brain stopped. Ask again: it starts fresh."})
+            if self.left:
+                self.left = 0
+                self.finish("My brain stopped. Try again: it starts fresh.", False, False)
+        return False
+
+    def ring(self):
+        """Tells you what is due, and wakes up again for the next one. What came due while the laptop was off or asleep is told late, not lost."""
+        rows, now = brain.reminders(), time.time()
+        due = [row for row in rows if row[0] <= now + .5]
+        if due:
+            brain.reminders([row for row in rows if row not in due])
+            for at, words in due:
+                self.note(words[:1].upper() + words[1:], "Your reminder" if now - at < 90 else f"This was for {time.strftime('%A, %-I:%M %p', time.localtime(at))}", stay=True)
+            if shutil.which("canberra-gtk-play"):
+                subprocess.Popen(["canberra-gtk-play", "-i", "alarm-clock-elapsed"], stderr=subprocess.DEVNULL)
+        if self.bell:
+            GLib.source_remove(self.bell)
+        left = [at for at, _ in rows if at > now + .5]
+        self.bell = GLib.timeout_add(int(max(300, min(20, min(left) - now) * 1000)), self.rung) if left else 0      # 20 s at most: a sleeping laptop stops the timer
+        return False
+
+    def rung(self):
+        self.bell = 0
+        return self.ring()
+
+    # ---- what the brain may not do itself: it sits in the lock-box
+    def serve(self, m):
+        if m["service"] in ("run", "downloads", "youtube", "playing", "newest"):
+            try:
+                got = (self.run(m["commands"], m.get("note", ""), m.get("back")) if m["service"] == "run" else youtube(m["words"], m["which"], m.get("skip") or ()) if m["service"] == "youtube"
+                       else playing() if m["service"] == "playing" else newest() if m["service"] == "newest" else downloaded(m["since"]))
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as why:
+                got = {"error": f"That did not work ({type(why).__name__})."}
+            GLib.idle_add(lambda: self.brain.order(served=got) and False)
+            return
+        try:
+            got = terminal_text(**{k: m[k] for k in ("last", "lines", "whole") if k in m}) if m["service"] == "terminal" else press_paste(m["window"]) if m["service"] == "paste" else clip_text() if m["service"] == "clip" else clip(m["text"])
+        except (OSError, ValueError, subprocess.SubprocessError) as why:
+            got = {"error": f"The clipboard did not work ({type(why).__name__})."}
+        GLib.idle_add(lambda: self.brain.order(served=got) and False)
+
+    def run(self, commands, note, back=False):
+        """Shows the exact commands and runs them only after your yes. This happens here, outside the brain: the AI can not say yes for you."""
+        commands, folder, hint, self.stopped = [tuple(c) for c in commands], Path.home(), "", False
+        while True:
+            text = "\n".join(c for _, c in commands)
+            if re.search(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]", text):
+                return {"error": "The command holds hidden characters, so I don't run it."}
+            if len(text) > 1500 or text.count("\n") > 16:
+                return {"error": "The commands are too long to show here. Look at them in Claude and run them yourself."}
+            risky, slot = bool(DANGER.search(text)), [threading.Event(), None]
+            numbers = text if len(commands) == 1 else "\n".join(f"{i}. {c}" for i, (_, c) in enumerate(commands, 1))
+            words = f"{hint or note}\n\n{numbers}\n\nFolder: {str(folder).replace(str(Path.home()), '~')}".strip() + ("\nThen I send the output to Claude." if back else "") + ("\nIt can change your system: a click, not your voice." if risky else "")
+            GLib.idle_add(lambda s=slot, w=words, k=risky: self.show_question(w, True, s, k) and False)
+            slot[0].wait()
+            if self.stopped or slot[1] is None or slot[1] is False:
+                return {"error": "Okay, I did not run it."}
+            if slot[1] is True:
+                GLib.idle_add(lambda: self.tell_line(self.task, "Running in the terminal") and False)
+                return {**run_in_terminal(commands, folder, lambda: self.stopped), "alone": not back}
+            if back and re.search(r"\b(?:only|just) run\b|\b(?:don't|do not|without) (?:send|paste|sending|pasting)", slot[1], re.I):
+                back, hint = False, ""
+                continue
+            changed = direct(slot[1], commands, folder)      # you directed it: shown again before anything runs
+            commands, folder, hint = (*changed, "") if changed else (commands, folder, "Say yes, no, \"only the second one\" or \"in Demo-Project\"")
+
+    # ---- the background
+    def job(self, m):
+        job = self.jobs.get(m["job"])
+        if not job:
+            job = self.jobs[m["job"]] = Job(m["job"], m.get("text", ""), self)
+            self.job_list.pack_start(job, False, False, 0)
+            job.show_all()
+        job.tell(m)
+        self.job_fold.reveal(bool(self.goal) and self.mode == "full")
+        self.peek()
+        if not self.left and self.goal and not self.speaking and not self.end_fold.get_reveal_child():
+            if job.state == "running":
+                self.tell_line(job.text[:1].upper() + job.text[1:], f"In the background: {m.get('step') or 'working'}")
+            elif job.state in Job.ENDED:
+                if self.mode == "mini":
+                    self.rest()
+                else:
+                    self.tell_line(m.get("said") or "Done", job.text)
+                    self.face.feel("happy" if job.state == "done" else "sorry")
+        self.view()
+        if self.idle and not any(j.state == "waits" for j in self.jobs.values()):
+            self.idle.terminate()
+            self.idle = None
+
+    def drop(self, job):
+        self.jobs.pop(job.number, None)
+        job.destroy()
+        self.job_fold.reveal(bool(self.jobs) and self.mode == "full")
+
+    def peek(self):
+        """Asks for a new picture about once a second, only while you are looking."""
+        if not self.peeking and self.goal and self.mode == "full" and any(j.state in ("running", "asks") for j in self.jobs.values()):
+            self.brain.order(peek=True)
+            self.peeking = GLib.timeout_add(1100, self.peek_again)
+
+    def peek_again(self):
+        self.peeking = 0
+        self.peek()
+        return False
+
+    def answer_job(self, job):
+        self.asked_job = job
+        self.open(typing=True)
+
+    def wrong_goal(self, goal):
+        self.brain.order(wrong=True, goal=goal)
+        self.ask_lesson(goal)
+
+    def was_wrong(self, *_):
+        self.brain.order(wrong=True)
+        self.ask_lesson(self.goal_said)
+
+    def ask_lesson(self, goal):
+        """What should it have done? Your answer becomes something it remembers."""
+        self.bad.hide()
+        if not self.goal:
+            self.open(typing=not self.ear.there())
+        self.lesson = goal
+        self.tell_line("What should I have done?", "Forgotten. Say it, or click and type it")
+        self.face.feel("sorry")
+        self.pulse()
+        if self.mode == "full":
+            self.entry.set_placeholder_text("What should I have done?")
+        elif not self.mic_on:
+            self.talk()
+            self.tell_line("What should I have done?", "Forgotten. Say it, or click and type it")
+        self.view()
+
+    def note(self, title, body, actions=None, stay=False):
+        """A notification. actions: {key: (words, what happens)}."""
+        call = ["notify-send", "-a", "The hand", "-i", "input-mouse", "-h", "boolean:SWAYNC_NO_SCRIPT:true", "-t", "0" if stay else "7000"]
+        for key, (words, _) in (actions or {}).items():
+            call += ["-A", f"{key}={words}"]
+
+        def wait():
+            try:
+                chosen = subprocess.run([*call, "--", title[:120], GLib.markup_escape_text(body[:300])], capture_output=True, text=True).stdout.strip()
+            except OSError:
+                return
+            if actions and chosen in actions:
+                GLib.idle_add(lambda: actions[chosen][1]() and False)
+        threading.Thread(target=wait, daemon=True).start()
+
+    def watch_hands(self, on):
+        """Tells the brain while you type or move the mouse, so that it does not take the keyboard from you."""
+        if on and (not self.hands or self.hands.poll() is not None):
+            try:
+                self.hands = subprocess.Popen(["swayidle", "-w", "timeout", "1", "echo still", "resume", "echo typing"], stdout=subprocess.PIPE, text=True, stderr=subprocess.DEVNULL)
+            except OSError:
+                return
+
+            def read(proc):
+                for line in proc.stdout:
+                    GLib.idle_add(lambda typing=line.strip() == "typing": self.brain.order(typing=typing) and False)
+            threading.Thread(target=read, args=(self.hands,), daemon=True).start()
+        elif not on and self.hands:
+            self.hands.terminate()
+            self.hands = None
+            self.brain.order(typing=False)
+
+    def watch_idle(self):
+        """Tells the brain when you have not touched anything for a minute. Runs only while a task waits for that."""
+        if self.idle and self.idle.poll() is None:
+            return
+        try:
+            self.idle = subprocess.Popen(["swayidle", "-w", "timeout", "60", "echo away", "resume", "echo back"], stdout=subprocess.PIPE, text=True)
+        except OSError:
+            return
+
+        def read(proc):
+            for line in proc.stdout:
+                GLib.idle_add(lambda away=line.strip() == "away": self.brain.order(away=away) and False)
+        threading.Thread(target=read, args=(self.idle,), daemon=True).start()
+
+    def sign_in(self, *_):
+        """The background browser has a profile of its own. You sign in once, in a window you can see."""
+        self.close()
+        self.brain.order(close_desk=True)
+        GLib.timeout_add(1500, lambda: subprocess.Popen([
+            "niri", "msg", "action", "spawn", "--", "brave", f"--user-data-dir={brain.STORE / 'browser'}", "--password-store=basic", "--no-first-run",
+            "https://accounts.google.com"]) and False)
+        self.note("Sign in where the hand should work for you", "This browser belongs to the hand. Sign in, then close the window. It stays signed in.")
+
+    def finish(self, said, good, learned):
+        """A request is done. The next one in line starts by itself."""
+        self.answer = False
+        self.ask_fold.reveal(False)
+        self.ghost(False)
+        self.pulse()
+        long = len(said) > 70 or "\n" in said
+        if self.left:                                  # more to do: the result is only a line
+            self.caption(said, True)
+            return
+        if self.mode == "mini":
+            if any(j.state == "running" for j in self.jobs.values()):
+                self.view()
+                return
+            self.size("talk")                          # it was out of your way: the result comes out for a moment
+            self.until = time.monotonic() + 4
+        if not self.speaking:
+            self.caption("")
+        self.tell_line(self.task if long else said, "" if long else self.task)
+        self.said.set_text(said)
+        self.end_fold.reveal(long)
+        self.bad.set_visible(learned)
+        if not self.mic_on:
+            self.until = time.monotonic() + (12 if long or learned else 3.5)
+        self.view()
+        self.face.feel("happy" if good else "sorry" if good is False else "idle")
+
+    def halt(self, *_):
+        self.tell_line("Stopping")
+        self.answer, self.stopped = False, True
+        if self.slot:
+            self.slot[0].set()
+            self.slot = None
+        self.ask_fold.reveal(False)
+        self.brain.order(halt=True)
+        self.let_go()
+
+    def clear(self):
+        self.tell_line("")
+        self.caption("")
+        for fold in (self.ask_fold, self.end_fold, self.plan_fold):
+            fold.reveal(False)
+        for old in self.steps.get_children():
+            old.destroy()
+        self.bad.hide()
+
+    def ghost(self, on):
+        """Lets a click pass through the panel to what is behind it."""
+        self.ghostly = on
+        self.shape()
+        self.win.queue_draw()
+
+    def show_question(self, text, choice, slot=None, click=False):
+        """slot: a question of the window itself, answered into it. click: only a click counts as yes."""
+        self.answer, self.choice, self.slot, self.click = True, choice, slot, click
+        self.asks.set_text(text)
+        if self.mode == "mini":
+            self.size("talk")
+        self.pulse()
+        self.caption("")
+        for b in (self.yes, self.no):
+            b.set_visible(choice)
+        self.tell_line("Run this in the terminal?" if slot else "May I?" if choice else "I need you", self.task)
+        self.ask_fold.reveal(True)
+        self.view()
+        if not self.mic_on and self.ear.there():       # answer by voice or by a click: your keyboard stays yours
+            self.talk()
+            self.first = False
+            self.tell_line("Run this in the terminal?" if slot else "May I?" if choice else "I need you", self.task)
+            self.view()
+        elif not choice and not self.ear.there():
+            self.type()
+
+    def reply(self, value):
+        if not self.answer:
+            return
+        self.answer = False
+        self.ask_fold.reveal(False)
+        if self.mode == "full":
+            self.focus(False)
+            self.size("talk")
+        self.tell_line(self.task, value if isinstance(value, str) else "Doing it" if value else "Okay, not that")
+        self.view()
+        if self.slot:
+            slot, self.slot = self.slot, None
+            slot[1] = value
+            slot[0].set()
+            return
+        GLib.timeout_add(150, lambda: self.brain.order(answer=value) and False)      # the window has the keyboard again by then
+
+
+def broken(kind, why, trace):
+    """An error in the window: written down, and said, instead of nothing happening."""
+    sys.__excepthook__(kind, why, trace)
+    subprocess.Popen(["notify-send", "-a", "The hand", "The hand had a problem", f"{kind.__name__}: {why}\nDetails: ~/.local/state/s10/hand.log"])
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.s10.hand", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.panel = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        for css in (kit.CSS, CSS):
+            provider = Gtk.CssProvider()
+            provider.load_from_data(css)
+            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        for name, what in (("toggle", lambda p: p.toggle()), ("type", lambda p: p.open(typing=True))):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda *_, w=what: self.act(w))
+            self.add_action(action)
+        self.hold()
+
+    def do_command_line(self, line):
+        self.panel = self.panel or Panel(self)
+        if "--type" in line.get_arguments():
+            self.panel.open(typing=True)
+        elif "--warm" not in line.get_arguments():
+            self.panel.toggle()
+        return 0
+
+    def act(self, what):
+        self.panel = self.panel or Panel(self)
+        what(self.panel)
+
+
+def check():
+    def line(ok, good, bad):
+        print(f"  {'✓' if ok else '✗'} {good if ok else bad}")
+        return ok
+    boxed = subprocess.run([sys.executable, BRAIN, "--box"]).returncode == 0
+    fine = [line(boxed, "locked in: no Documents, no Downloads, no internet", "the lock-box did not close (needs Linux 6.7 or newer)"),
+            line(Path(brain.SERVER).exists(), "the hand is installed", "niri-computer-use is missing"),
+            line(Ear.there(), "the ears are installed", "no ears yet: s10-hand-setup")]
+    try:
+        fine.append(line(True, f"the local AI answers: {brain.Mind().ready()}", ""))
+    except brain.Trouble as why:
+        fine.append(line(False, "", str(why)))
+    print("\nMeasured on this laptop (about half a minute, nothing is clicked):")
+    subprocess.run([sys.executable, BRAIN, "--health"])
+    switch = subprocess.run(["busctl", "--user", "get-property", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status", "IsEnabled"], capture_output=True, text=True).stdout.strip()
+    line(switch == "b true", "apps may tell the names of their buttons", "apps do not tell the names of their buttons: close the hand and start it again")
+    return 0 if all(fine) else 1
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--youtube"]:      # s10-hand --youtube "best headset": what it reads from YouTube, nothing is opened
+    said, began = " ".join(sys.argv[2:]) or "best headset", time.monotonic()
+    try:
+        videos = search(said)
+    except (OSError, ValueError, KeyError) as why:
+        print(f"did not work: {type(why).__name__}", flush=True)
+        os._exit(1)
+    dated = [v for v in videos if v["days"] < 1e6]
+    print(f"{time.monotonic() - began:.1f} s: {len(videos)} videos, {sum(v['count'] > 0 for v in videos)} with views, {len(dated)} with a date, {sum(v['seconds'] > 0 for v in videos)} with a length")
+    for which in ("1", "2", "most", "new", "recent"):
+        v = choose(videos, which)
+        print(f"{which:>6}: " + (f"{v['title'][:70]} | {v['views'] or 'no views'} | {f'{v["days"]:.0f} days old' if v['days'] < 1e6 else 'no date'}" if v else "nothing found"))
+elif __name__ == "__main__":
+    sys.excepthook = broken
+    sys.exit(check() if "--check" in sys.argv else App().run(sys.argv))

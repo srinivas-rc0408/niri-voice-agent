@@ -1,0 +1,195 @@
+"""s10-hand-kit — the few GTK building blocks the panel is drawn with: labels, buttons, icons, a canvas that sleeps, a clear layer window."""
+import math
+import time
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, Gtk, GtkLayerShell as Layer, Pango  # noqa: E402
+
+CSS = b"""
+window.s10-stage { background: transparent; }
+.card { background-color: rgb(15,15,19); border: 1px solid rgba(255,255,255,.11); border-radius: 24px; }
+.page { padding: 18px 20px 20px 20px; }
+.page label { color: #ececf0; font: 500 13px "Inter", sans-serif; }
+.page label.title { font-size: 17px; font-weight: 700; }
+.page label.dim { color: #9a9aa4; font-size: 12px; }
+.page label.cap { color: #7d7d88; font-size: 11px; font-weight: 600; letter-spacing: .4px; }
+.page label.bad { color: #ff8f8f; font-size: 12px; }
+.page label.big { font-size: 20px; font-weight: 700; }
+.page label.code { font-size: 26px; font-weight: 700; letter-spacing: 6px; }
+.page button { background-image: none; background-color: rgba(255,255,255,.075); color: #ececf0; border: none; outline: none;
+  border-radius: 12px; box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; padding: 9px 14px;
+  transition: background-color 160ms ease, color 160ms ease; }
+.page button label { font: 600 12px "Inter", sans-serif; transition: color 160ms ease; }
+.page button:hover { background-color: rgba(255,255,255,.15); }
+.page button:active { background-color: rgba(255,255,255,.24); }
+.page button:disabled { opacity: .45; }
+.page button.on, .page button.go { background-color: #ffffff; }
+.page button.on label, .page button.go label { color: #101014; }
+.page button.go:hover { background-color: #dcdce2; }
+.page button.quiet { background-color: transparent; padding: 7px; border-radius: 10px; }
+.page button.quiet:hover { background-color: rgba(255,255,255,.10); }
+.row { border-radius: 14px; background-color: transparent; transition: background-color 180ms ease; }
+.row.hot { background-color: rgba(255,255,255,.065); }
+.row.on { background-color: rgba(255,255,255,.10); }
+.row label.name { font-size: 13.5px; font-weight: 600; }
+.page entry { background-image: none; background-color: rgba(255,255,255,.07); color: #ffffff; caret-color: #ffffff; border: 1px solid rgba(255,255,255,.12);
+  border-radius: 12px; box-shadow: none; padding: 7px 12px; min-height: 22px; font: 500 13px "Inter", sans-serif; transition: border-color 160ms ease; }
+.page entry:focus { border-color: rgba(255,255,255,.55); }
+.page entry image { color: #b4b4bc; }
+scrolledwindow, viewport, eventbox { background: transparent; border: none; }
+scrollbar { background: transparent; border: none; }
+scrollbar slider { min-width: 4px; min-height: 28px; background: rgba(255,255,255,.22); border: 2px solid transparent; border-radius: 99px; }
+undershoot, overshoot { background: none; }
+"""
+
+
+def add_class(widget, name, on=True):
+    style = widget.get_style_context()
+    (style.add_class if on else style.remove_class)(name)
+    return widget
+
+
+def label(value="", css="", wrap=False):
+    item = Gtk.Label(label=value, xalign=0)
+    if wrap:
+        item.set_line_wrap(True)
+        item.set_max_width_chars(38)
+    else:
+        item.set_ellipsize(Pango.EllipsizeMode.END)
+    return add_class(item, css) if css else item
+
+
+def box(vertical=True, spacing=0, *items):
+    item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL, spacing=spacing)
+    for child in items:
+        item.pack_start(child, False, False, 0)
+    return item
+
+
+def button(title, action, css=""):
+    item = Gtk.Button(label=title)
+    item.connect("clicked", lambda *_: action())
+    return add_class(item, css) if css else item
+
+
+def on_enter(entry, action):
+    def pressed(_w, ev):
+        if Gdk.keyval_name(ev.keyval) in ("Return", "KP_Enter", "ISO_Enter"):
+            action()
+            return True
+        return False
+    entry.connect("key-press-event", pressed)
+
+
+ICONS = None
+
+
+def icon(*names, size=18):
+    """Symbolic icon from Adwaita whatever the desktop theme is, so all panels match."""
+    global ICONS
+    if ICONS is None:
+        ICONS = Gtk.IconTheme()
+        ICONS.set_custom_theme("Adwaita")
+    image = Gtk.Image()
+    set_icon(image, *names, size=size)
+    return image
+
+
+def set_icon(image, *names, size=18):
+    if getattr(image, "s10", None) == names:
+        return
+    image.s10 = names
+    scale = image.get_scale_factor()
+    for name in names:
+        info = ICONS.lookup_icon_for_scale(name + "-symbolic", size, scale, Gtk.IconLookupFlags.FORCE_SIZE)
+        if info:
+            pix, _sym = info.load_symbolic(Gdk.RGBA(.93, .93, .95, 1), None, None, None)
+            image.set_from_surface(Gdk.cairo_surface_create_from_pixbuf(pix, scale, None))
+            return
+    image.clear()
+
+
+class Slide(Gtk.Revealer):
+    """Revealer that takes no room at all (not even the gap next to it) once it is closed."""
+
+    def __init__(self, child, shown=False, ms=240):
+        super().__init__(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN, transition_duration=ms)
+        child.show_all()
+        self.add(child)
+        self.set_no_show_all(True)
+        self.set_visible(shown)
+        self.set_reveal_child(shown)
+        self.connect("notify::child-revealed", lambda *_: self.set_visible(self.get_reveal_child()))
+
+    def reveal(self, on):
+        if on != self.get_reveal_child():
+            if on:
+                self.show()
+            self.set_reveal_child(on)
+            if not self.get_mapped():
+                self.set_visible(on)
+
+
+def rounded(cr, x, y, w, h, r):
+    cr.new_sub_path()
+    for i, (px, py) in enumerate(((x + w - r, y + r), (x + w - r, y + h - r), (x + r, y + h - r), (x + r, y + r))):
+        cr.arc(px, py, r, (i - 1) * math.pi / 2, i * math.pi / 2)
+    cr.close_path()
+
+
+class Canvas(Gtk.DrawingArea):
+    """Drawing area that only animates while `step(dt)` returns True, at most `fps` times a second (0 = every frame)."""
+    fps = 0
+
+    def __init__(self, w, h):
+        super().__init__()
+        self.tick, self.last = 0, 0
+        self.set_size_request(w, h)
+        self.connect("draw", lambda _w, cr: self.paint(cr))
+        self.connect("map", lambda *_: self.wake())
+        self.connect("unmap", lambda *_: self.sleep())
+
+    def wake(self):
+        if not self.tick and self.get_mapped():
+            self.last = time.monotonic()
+            self.tick = self.add_tick_callback(self.frame)
+
+    def sleep(self):
+        if self.tick:
+            self.remove_tick_callback(self.tick)
+            self.tick = 0
+
+    def frame(self, *_):
+        now = time.monotonic()
+        if self.fps and now - self.last < .92 / self.fps:
+            return True
+        dt, self.last = min(now - self.last, .08), now
+        more = self.step(dt)
+        self.queue_draw()
+        if not more:
+            self.tick = 0
+        return more
+
+    def step(self, _dt):
+        return False
+
+
+class Stage:
+    """Only its window: clear, above everything, tied to the edges you name."""
+
+    def layer(self, *edges):
+        win = add_class(Gtk.ApplicationWindow(application=self.app), "s10-stage")
+        visual = win.get_screen().get_rgba_visual()
+        if visual:
+            win.set_visual(visual)
+        win.set_app_paintable(True)
+        Layer.init_for_window(win)
+        Layer.set_namespace(win, "s10-stage")
+        Layer.set_layer(win, Layer.Layer.OVERLAY)
+        for edge in edges:
+            Layer.set_anchor(win, edge, True)
+        return win

@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# s10-hand-setup — downloads what the hand needs, once. Safe to run again: it does only what is missing.
+#   s10-hand-setup             ears, eyes, the model, the background desk, a check
+#   s10-hand-setup --allow off no Allow click each time (on: ask again). It still asks before it sends, pays or deletes
+#   s10-hand-setup --exam      lets every installed Ollama model do the exam (22 screens, one right move each) and uses the best
+#   s10-hand-setup --exam X    tries one more: X is a name for "ollama pull", for example qwen3.5:4b
+# The internet is used here, for the downloads, and never by the parts that think, hear and see.
+set -euo pipefail
+STORE="${XDG_DATA_HOME:-${HOME:?}/.local/share}/s10-hand"; EAR="$STORE/ear"
+BIN="$(dirname "$(readlink -f "$0")")"
+PY=/usr/bin/python3
+FROM=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
+SPEECH=sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25
+SPEECH_SUM=393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96
+VAD_SUM=9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6
+ok()   { printf '  \e[32m✓\e[0m %s\n' "$*"; }
+say()  { printf '\n\e[1m%s\e[0m\n' "$*"; }
+die()  { printf '  \e[31m✗\e[0m %s\n' "$*" >&2; exit 1; }
+ask()  { local a; read -rp "  $1 [y/N] " a </dev/tty && [[ $a == [yY]* ]]; }
+models() { ollama list 2>/dev/null | awk 'NR>1 && !/embed/ {print $1}'; }
+restart() {
+  pkill -f "^/usr/bin/python3 .*/s10-hand( --warm)?$" 2>/dev/null || true
+  setsid -f "$PY" "$BIN/s10-hand" --warm >/dev/null 2>&1
+}
+hand() {      # where niri-computer-use is
+  local p
+  for p in "$HOME/.local/bin/niri-computer-use" "$HOME/.cargo/bin/niri-computer-use" "$(command -v niri-computer-use || true)"; do
+    if [ -n "$p" ] && [ -x "$p" ]; then echo "$p"; return; fi
+  done
+  return 1
+}
+
+exam() {
+  if grep -q '^qwen3.5:4b' <<<"$(models)" && ! grep -q '^s10-hand:' <<<"$(models)"; then      # it shares its files, so it takes no space
+    if "$PY" "$BIN/s10-hand-brain" --lighten 2>/dev/null; then ok "made a lighter copy of qwen3.5:4b, without the picture part, so that it fits on a 4 GB card"
+    else echo "  (no lighter copy: qwen3.5:4b is used as it is)"; fi
+  fi
+  say "The exam: 22 screens, one right move each. Nothing is clicked."
+  local results="" one line speeds
+  for one in $(models); do
+    echo "  $one"
+    line=$("$PY" "$BIN/s10-hand-brain" --exam "$one" | tail -1) || { echo "  $one could not take part"; continue; }
+    results+="$line"$'\n'
+  done
+  results=$(printf '%s' "$results" | sort -k1,1nr -k2,2n)
+  [ -n "$results" ] || die "no model could answer. Install one:  ollama pull qwen3.5:4b"
+  echo; printf '%s\n' "$results" | awk '{printf "  %2d of 22 right, %4s s per answer   %s\n", $1, $2, $3}'
+  one=$(printf '%s\n' "$results" | awk 'NR==1{print $3}')
+  printf '%s\n' "$one" >"$STORE/model"
+  ok "the hand now thinks with $one"
+  if speeds=$("$PY" "$BIN/s10-hand-brain" --tune 2>/dev/null); then
+    printf '  speed: %s s per answer, now %s s\n' "${speeds% *}" "${speeds#* }"
+  fi
+}
+
+case "${1:-}" in "" | --allow | --exam) ;; *) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 2 ;; esac
+mkdir -p "$STORE"; chmod 700 "$STORE"
+
+if [ "${1:-}" = --allow ]; then
+  case "${2:-}" in
+    off) touch "$STORE/no-allow"; ok "it starts without the Allow click. Other AI programs still ask" ;;
+    on)  unlink "$STORE/no-allow" 2>/dev/null || true; ok "it asks for Allow again" ;;
+    *)   die "say: s10-hand-setup --allow off   or   --allow on" ;;
+  esac
+  restart; exit
+fi
+
+command -v ollama >/dev/null || die "Ollama is not installed. Arch:  sudo pacman -S ollama   Others:  https://ollama.com/download/linux"
+ollama list >/dev/null 2>&1 || die "Ollama does not answer. Start it:  sudo systemctl enable --now ollama"
+if [ "${1:-}" = --exam ]; then
+  [ -z "${2:-}" ] || ollama pull "$2"
+  exam; restart; exit
+fi
+
+say "1. What has to be there"
+server=$(hand) || die "niri-computer-use is missing: https://ayagmar.github.io/niri-computer-use/"
+for need in "uv uv" "parec libpulse" "curl curl" "wtype wtype" "wl-copy wl-clipboard" "tar tar" "bzip2 bzip2"; do
+  command -v "${need% *}" >/dev/null || die "${need% *} is missing. On Arch:  sudo pacman -S ${need#* }"
+done
+ok "everything"
+
+say "2. Ears (speech to text, 880 MB, once)"
+if [ -x "$EAR/bin/python" ] && [ -e "$EAR/model/decoder.int8.onnx" ]; then
+  ok "already there"
+else
+  new=$(mktemp -d "$STORE/ear-new.XXXX"); trap 'rm -rf -- "${new:?}"' EXIT
+  curl -fL --retry 3 -# -o "$new/speech.tar.bz2" "$FROM/$SPEECH.tar.bz2"
+  curl -fL --retry 3 -# -o "$new/silero_vad.onnx" "$FROM/silero_vad.onnx"
+  printf '%s  %s\n' "$SPEECH_SUM" "$new/speech.tar.bz2" "$VAD_SUM" "$new/silero_vad.onnx" | sha256sum --quiet -c || die "a download is damaged: run this again"
+  uv venv -q --seed -p 3.12 --relocatable "$new/env"
+  uv pip install -q -p "$new/env/bin/python" sherpa-onnx==2.0.4 numpy==2.6.0
+  tar -xjf "$new/speech.tar.bz2" -C "$new"
+  mv "$new/$SPEECH" "$new/env/model"; mv "$new/silero_vad.onnx" "$new/env/"
+  if [ -e "$EAR" ]; then mv "$EAR" "$new/old"; fi      # an unfinished one goes away with the rest
+  mv "$new/env" "$EAR"
+  ok "installed"
+fi
+"$EAR/bin/python" "$BIN/s10-hand-ear" "$EAR" --check >/dev/null 2>&1 || die "the ears do not work. See why:  $EAR/bin/python $BIN/s10-hand-ear $EAR --check"
+ok "it understands speech"
+
+say "3. Eyes (reads the text on the screen, 70 MB, once)"
+if ! "$EAR/bin/python" "$BIN/s10-hand-see" --check >/dev/null 2>&1; then
+  uv pip install -q -p "$EAR/bin/python" rapidocr==3.10.1 onnxruntime==1.32.0 numpy==2.6.0
+  uv pip uninstall -q -p "$EAR/bin/python" opencv-python 2>/dev/null || true
+  uv pip install -q --reinstall -p "$EAR/bin/python" opencv-python-headless==5.1.0.95      # the variant without windows
+  "$EAR/bin/python" "$BIN/s10-hand-see" --check >/dev/null 2>&1 || die "the eyes do not work. See why:  $EAR/bin/python $BIN/s10-hand-see --check"
+fi
+ok "it can read the screen"
+
+say "4. The mind"
+if ! grep -Eq '^(s10-hand|qwen3\.5:4b)' <<<"$(models)" && ask "Download qwen3.5:4b (3.4 GB)? It is the model this was made with."; then
+  ollama pull qwen3.5:4b || echo "  not downloaded; going on with what you have"
+fi
+exam
+
+say "5. The background desk (it works there while you work here)"
+command -v cage >/dev/null || echo "  cage is missing. Without it, tasks use your own screen. On Arch:  sudo pacman -S cage at-spi2-core"
+if [ ! -e "$STORE/desk/niri-computer-use/policy.toml" ]; then
+  if ask "Let it start on its own desk without asking? It cannot reach your windows from there."; then rule=(); else rule=(ask); fi
+  "$PY" "$BIN/s10-hand-brain" --desk-policy "${rule[@]}"
+fi
+"$server" desk stop hand >/dev/null 2>&1 || true
+if why=$("$server" desk start hand 2>&1 >/dev/null); then
+  ok "the desk works"
+  "$server" desk stop hand >/dev/null 2>&1 || true
+else
+  echo "  ✗ the desk does not start, so tasks use your own screen. The reason:"
+  printf '%s\n' "$why" | tail -4 | sed 's/^/    /'
+fi
+
+say "6. The check"
+pkill -f "^/usr/bin/python3 .*/s10-hand( --warm)?$" 2>/dev/null || true
+"$PY" "$BIN/s10-hand" --check || die "something above is missing"
+restart
+say "Ready. Press Mod+H and talk, or type."

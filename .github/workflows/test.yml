@@ -1,0 +1,29 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -W ignore -m unittest tests/test_hand.py
+      - run: python tests/coverage.py --missed
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx run ruff check bin/s10-hand bin/s10-hand-brain bin/s10-hand-ear bin/s10-hand-kit bin/s10-hand-see bin/s10-media tests
+      - run: shellcheck -S warning install.sh bin/s10-hand-setup bin/screenrec

@@ -1,0 +1,18 @@
+// Add these to ~/.config/niri/config.kdl. If a key is taken already, choose another one.
+// If your config has an environment or binds block, put the lines into that one.
+
+// The hand starts hidden, so the first Mod+H is instant.
+spawn-at-startup "sh" "-c" "exec /usr/bin/python3 ~/.local/bin/s10-hand --warm"
+
+environment {
+    // Electron apps (Claude, VS Code, Slack) tell the names of their buttons only if this is set when they start.
+    ACCESSIBILITY_ENABLED "1"
+}
+
+binds {
+    Mod+H repeat=false hotkey-overlay-title="The hand: say it or type it" { spawn-sh "gapplication action dev.s10.hand toggle 2>/dev/null || exec /usr/bin/python3 ~/.local/bin/s10-hand"; }
+    Mod+Shift+H repeat=false hotkey-overlay-title="The hand: type it" { spawn-sh "gapplication action dev.s10.hand type 2>/dev/null || exec /usr/bin/python3 ~/.local/bin/s10-hand --type"; }
+
+    // The emergency stop. The agent cannot press this itself. Allow it again with: niri-computer-use resume
+    Mod+Shift+Escape allow-inhibiting=false allow-when-locked=true hotkey-overlay-title="Stop the AI" { spawn "~/.local/bin/niri-computer-use" "stop"; }
+}
