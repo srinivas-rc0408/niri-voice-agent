@@ -1,4 +1,4 @@
-# Open Hands: desktop agent
+# niri voice agent
 
 Press `Mod+H`, say what you want, and it happens on your own desktop. It opens apps, clicks buttons, fills in fields, searches, plays, copies
 and pastes. Speech, thinking and reading the screen all run on your computer. There is no account and no cloud model.
@@ -72,7 +72,7 @@ On Arch:
 sudo pacman -S --needed ollama uv python-gobject python-cairo gtk3 gtk-layer-shell adwaita-icon-theme inter-font \
   libpulse wtype wl-clipboard playerctl libnotify swayidle cage at-spi2-core
 sudo systemctl enable --now ollama
-git clone https://github.com/srinivas-rc0408/Open-Hands--Destop-agent.git ~/open-hands-desktop
+git clone https://github.com/srinivas-rc0408/niri-voice-agent.git ~/open-hands-desktop
 cd ~/open-hands-desktop
 ./install.sh
 ```
